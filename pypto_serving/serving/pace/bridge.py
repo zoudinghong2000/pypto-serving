@@ -58,12 +58,14 @@ class ProgramCall:
 
 
 class RequestView:
-    def __init__(self, owner, raw):
+    def __init__(self, owner, raw, ingress_order):
         self.owner = owner
         self.raw = raw
         self.job_id = raw.pace_call.program
         self.request_id = raw.request_id
         self.arrival_time = owner.clock()
+        # Tie-break equal timestamps at ingress, before a root can be held.
+        self.arrival_key = (raw.arrival_time, ingress_order)
         self.num_preemptions = 0
         self.terminal = None
         self.potential = 0
@@ -72,7 +74,6 @@ class RequestView:
         self.restore_base = 0
         self.replay_target = 0
         self.started_at = None
-        self.pressure_order = None
         self.private_key = None
         self.confirmed = 0
 

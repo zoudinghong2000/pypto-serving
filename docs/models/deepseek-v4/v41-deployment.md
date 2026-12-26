@@ -195,10 +195,15 @@ and processes the remaining suffix. Missing pages lead to recomputation.
 Constrained generation and externally owned cache state remain protected.
 The native worker preserves a seeded host sampler across a PACE pause. Hardware
 numerics, transfer ordering and speed require independent device validation.
-Under physical pressure, only lower-priority, recoverable requests in the
-same partition can be displaced. PACE preserves the original admission rank
-across restarts, favors selected programs and waits for outstanding replies
-before reclaiming a victim's pages.
+
+PathWait orders waiting requests and PACE selects programs for active
+isolation. When a running request cannot grow its cache, passive preemption
+protects earlier arrivals. Only later, recoverable requests in the same
+partition are eligible. The newest eligible request with no outstanding
+replies is preferred. If all eligible requests have outstanding replies,
+the scheduler drains one and rechecks capacity before releasing any pages.
+Equal arrival timestamps are ordered at ingress. Root-room release and
+restarts preserve that order.
 
 To run the CPU-only tests with synthetic responses and copy completions, use
 `python -m pytest -q tests/unit/serving/sched/test_pace_a3.py`.

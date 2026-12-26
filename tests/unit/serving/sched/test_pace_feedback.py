@@ -218,57 +218,110 @@ def test_partition_load_charges_confirmed_generated_history_on_replay():
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_descendant_can_reclaim_older_lower_rank_only_after_last_ack(asynchronous, monkeypatch):
+def test_passive_pressure_protects_older_request_and_drains_descendant(asynchronous, monkeypatch):
     s = make_engine(asynchronous=asynchronous).scheduler
     s.configure_root_room([], 0)
     free = available(s)
     s.add_request(request("parent", 512, job="p", count=1, token=99))
     s.now = 10
     step(s)
-    low = request("low", job="early", count=420)
-    s.add_request(low)
-    # Build a complete page of generated history beyond the original 768
-    # input tokens, including the 128-token margin required for replay.
+    older = request("older", job="early", count=440)
+    s.add_request(older)
+    step(s)
+    child = request("child", job="p", parents=("parent",), count=420)
+    s.add_request(child)
+    # The new child inherits ten seconds of path wait. That gives it a
+    # forced waiting tier, not permission to evict an older running peer.
+    assert s.path_state.waiting_tier("child", s.now) == 2
+    step(s)
+    step(s)
+    assert older.cache_partition == child.cache_partition
+    assert s._preempt_lowest_priority(child, set(), {}, SchedulerOutput()) is None
+    # Include a complete generated history page and the 128-token replay
+    # margin. Only confirmed tokens may be used when making the checkpoint.
     for _ in range(384):
         complete(s, submit(s), .001)
-    high = request("high", job="p", parents=("parent",), count=99)
-    s.add_request(high)
-    step(s)
-    step(s)
-    assert low.cache_partition == high.cache_partition
-    assert s._pressure_rank(high) < s._pressure_rank(low)
     if asynchronous:
         inflight = submit(s)
     original = s._try_allocate_request_blocks
 
     def allocate(r, n, *args, **kwargs):
-        if r is high and low in s.running:
+        if r is older and child in s.running:
             return False
         return original(r, n, *args, **kwargs)
 
     monkeypatch.setattr(s, "_try_allocate_request_blocks", allocate)
     plan = submit(s)
     if asynchronous:
-        assert not plan.preempted_requests and "low" in s.draining
-        assert s.outstanding["low"] > 0
+        assert not plan.preempted_requests and "child" in s.draining
+        assert s.outstanding["child"] > 0
+        assert not s.counters["history_checkpoints"]
         ack(s, inflight)
         if not plan.is_empty:
             ack(s, plan)
-        assert not s.outstanding["low"]
+        assert not s.outstanding["child"]
         plan = submit(s)
-    assert plan.preempted_requests == [low]
-    assert [r.request for r in plan.scheduled_requests] == [high]
-    assert low.num_replay_tokens == len(low.output_token_ids) >= 2
+    assert plan.preempted_requests == [child]
+    assert [r.request for r in plan.scheduled_requests] == [older]
+    assert child.num_replay_tokens == len(child.output_token_ids) >= 385
     assert s.counters["history_checkpoints"] == 1
-    assert low.group_checkpoint_boundary == 1024
+    assert child.group_checkpoint_boundary == 1024
     ack(s, plan)
-    rank = s._pressure_rank(low)
     step(s)
-    assert s._pressure_rank(low) == rank
-    assert s._preempt_lowest_priority(low, set(), {}, SchedulerOutput()) is None
-    s.abort_request("low")
-    s.abort_request("high")
+    assert child in s.running
+    assert s._preempt_lowest_priority(child, set(), {}, SchedulerOutput()) is None
+    s.abort_request("older")
+    s.abort_request("child")
     drained(s, free)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_prefer_acked_younger_peer_and_break_ties_by_ingress(asynchronous):
+    s = make_engine(asynchronous=asynchronous).scheduler
+    s.configure_root_room([], 0)
+    free = available(s)
+    # Simulate a coarse clock. ID sort order is deliberately reversed.
+    first, second, third = (request(rid, count=10) for rid in ("z", "y", "x"))
+    for req in (first, second, third):
+        req.arrival_time = 1.
+    s.add_request(first)
+    step(s)
+    s.add_request(second)
+    s.add_request(third)
+    step(s)
+    step(s)
+    assert first.cache_partition == second.cache_partition == third.cache_partition
+    assert s._preempt_lowest_priority(third, set(), {}, SchedulerOutput()) is None
+    if asynchronous:
+        second.scheduling_held = True
+        inflight = submit(s)
+        second.scheduling_held = False
+        assert s.outstanding["x"] and not s.outstanding["y"]
+    result = s._preempt_lowest_priority(first, set(), {}, SchedulerOutput())
+    assert result["request"] is (second if asynchronous else third)
+    assert not s.draining
+    if asynchronous:
+        ack(s, inflight)
+    for req in (first, second, third):
+        s.abort_request(req.request_id)
+    drained(s, free)
+
+
+def test_delayed_root_keeps_arrival_protection_after_late_release():
+    s = make_engine().scheduler
+    s.configure_root_room(["run:root"], 4)
+    older = request("z", job="root", count=8)
+    later = request("a", job="other", count=8)
+    older.arrival_time = later.arrival_time = 1.
+    s.add_request(older)
+    s.add_request(later)
+    assert step(s)[0][0] == "a"
+    s.now = 4
+    step(s)
+    step(s)
+    assert older.cache_partition == later.cache_partition
+    assert s._preempt_lowest_priority(later, set(), {}, SchedulerOutput()) is None
+    assert s._preempt_lowest_priority(older, set(), {}, SchedulerOutput())["request"] is later
 
 
 def test_passive_preemption_never_crosses_partitions_or_takes_a_held_request():

@@ -13,6 +13,7 @@ import time
 import uuid
 from collections import Counter, defaultdict, deque
 from dataclasses import replace
+from itertools import count
 from types import SimpleNamespace
 
 from ..sched.scheduler import RequestStatus, Scheduler
@@ -61,6 +62,7 @@ class PaceScheduler(Scheduler):
         self.calls, self.dispatches, self.batch_by_row, self.projected_frontiers = {}, {}, {}, {}
         self.terminal_programs, self.aborted_runs, self.draining = set(), set(), set()
         self._pressure_drains = set()
+        self._ingress_order = count()
         self.outstanding, self.counters = Counter(), Counter()
         self._step_output = None
 
@@ -114,7 +116,7 @@ class PaceScheduler(Scheduler):
         self.validate_call(call)
         request.pace_call = call
         request.cache_namespace = call.namespace
-        view = RequestView(self, request)
+        view = RequestView(self, request, next(self._ingress_order))
         limits = (pool.blocks_per_partition * pool.spec.spec.token_capacity
                   for pool in self.kv_cache_manager._group_pools.values() if pool.spec.sliding_window is None)
         peak = min(self.config.max_seq_len, request.num_prompt_tokens + request.max_new_tokens) - 1
@@ -344,14 +346,11 @@ class PaceScheduler(Scheduler):
             return 0
         return super()._limit_scheduled_tokens(request, *args, **kwargs)
 
-    def _pressure_rank(self, request):
-        view = self.context.requests[request.request_id]
-        # Smaller ranks are protected. Keep the original admission rank over
-        # restarts so a resume boost cannot repeatedly invert the same pair.
-        return (view.job_id not in self.controller.selected, view.pressure_order)
-
     def _preempt_lowest_priority(self, exclude, scheduled_req_ids, num_scheduled_tokens, output):
-        protected = self._pressure_rank(exclude)
+        # PathWait and program selection govern admission and active isolation.
+        # For physical pressure keep an acyclic, stable order across restarts:
+        # a younger request may never reclaim an older request's local pages.
+        protected = self.context.requests[exclude.request_id].arrival_key
         eligible = []
         for r in self.running:
             if (r is exclude or r.status is not RequestStatus.RUNNING
@@ -359,9 +358,9 @@ class PaceScheduler(Scheduler):
                     or r.scheduling_held or r.prefill_complete or self._is_tail_held(r)
                     or super()._recompute_rejection(r) is not None):
                 continue
-            rank = self._pressure_rank(r)
-            if rank > protected:
-                eligible.append((not self.outstanding[r.request_id], rank, r))
+            arrival = self.context.requests[r.request_id].arrival_key
+            if arrival > protected:
+                eligible.append((not self.outstanding[r.request_id], arrival, r))
         if not eligible:
             return None
         ready, _, victim = max(eligible, key=lambda item: item[:2])
@@ -521,9 +520,6 @@ class PaceScheduler(Scheduler):
         view = self.context.requests[rid]
         if not state.ever_started:
             view.started_at = self.clock()
-            tier, bucket, *_ = self.path_state.waiting_key(
-                rid, view.started_at, remaining_uncached_prefill=0)
-            view.pressure_order = (tier, bucket, self.controller.program_order[view.job_id], state.enqueue_order)
         self._increment("event:resumed" if state.ever_started else "event:first_execution")
         self.path_state.enter_running(rid, self.clock())
         hit = scheduled.request.prefix_cache_hit_tokens
