@@ -77,6 +77,18 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
             "for DeepSeek V4 Flash W8A8 AR"
         )
     model = selected.configure(options)
+    policy = getattr(args, "scheduler_policy", "native")
+    if policy == "pace" and (args.pd_role or model.executor_cls != "PyptoDeepSeekV41A3Executor"
+                             or model.runtime.num_speculative_tokens or model.parallel.num_replicas != 1):
+        raise ValueError("PACE requires DeepSeek V4.1 A3 mixed serving, one replica and no speculative tokens")
+    if policy not in {"native", "pace"}:
+        raise ValueError("Unknown scheduler policy")
+    if policy == "pace":
+        from pypto_serving.serving.pace.adapter import validate_limits
+        validate_limits(args.max_queued_requests, args.queue_timeout_s, args.execution_timeout_s,
+                        args.kv_admission_budget_tokens, args.pace_max_stores, args.lazy_min_restore_gain_tokens)
+        if model.runtime.kv_offload_bytes < 0 or (model.runtime.kv_offload_bytes and not options.enable_prefix_caching):
+            raise ValueError("PACE DDR offload requires positive capacity and prefix caching")
     requested_runtime = getattr(args, "chip_runtime", None)
     if requested_runtime is not None and model.runtime.chip_runtime != requested_runtime:
         raise ValueError(f"{model.executor_cls} requires chip runtime {model.runtime.chip_runtime!r}")
@@ -101,6 +113,14 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         ),
         enable_prefix_cache=options.enable_prefix_caching and model.supports_prefix_cache,
         enable_dplb=args.enable_dplb,
+        scheduler_policy=policy,
+        pace_max_queued=getattr(args, "max_queued_requests", 64),
+        pace_queue_timeout_s=getattr(args, "queue_timeout_s", 0.0),
+        pace_execution_timeout_s=getattr(args, "execution_timeout_s", 0.0),
+        pace_admission_tokens=getattr(args, "kv_admission_budget_tokens", 0),
+        pace_max_stores=getattr(args, "pace_max_stores", 0),
+        pace_min_gain=getattr(args, "lazy_min_restore_gain_tokens", 0),
+        pace_diagnostics=getattr(args, "pace_diagnostics", False),
         enable_chunk_prefill=options.enable_chunked_prefill,
         async_scheduling=args.async_scheduling if model.supports_async_scheduling else False,
     )

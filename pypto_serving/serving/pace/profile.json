@@ -1,0 +1,65 @@
+{
+  "pathwait": {
+    "schema": "aps-pathwait-a24-v1",
+    "mode": "ratio_isolate_forced",
+    "descendant_force_ratio": 0.8,
+    "forced_fraction_threshold": 0.25
+  },
+  "restore_cost": {
+    "window_s": 10.0,
+    "high": 40.0,
+    "low": 10.0,
+    "confirmation_s": 10.0,
+    "gamma_high": 1.0,
+    "gamma_low": 0.9,
+    "victim_order": "newest_arrival",
+    "variant": "gamma_only"
+  },
+  "kv_util": {
+    "entry_ratio": 0.8,
+    "demand_ratio": 0.95,
+    "target_ratio": 0.95,
+    "recovery_ratio": 0.97,
+    "sample_s": 1.0,
+    "confirmation_s": 10.0,
+    "entry_growth_ratio": 0.03,
+    "dynamic_gamma": true,
+    "dynamic_gamma_all_causes": true
+  },
+  "prefill_speed": {
+    "enabled": true,
+    "window_s": 2.0,
+    "entry_speed": 2.0,
+    "minimum_remaining_s": 10.0,
+    "post_terminal_s": 0.0,
+    "context_aware_eta": true,
+    "entry_confirmation_s": 0.0
+  },
+  "exit_guard": {
+    "enabled": true,
+    "adaptive_confirmation": true,
+    "base_confirmation_s": 50.0,
+    "short_reentry_s": 120.0,
+    "forecast_enabled": true
+  },
+  "return_predictor": {
+    "cache_s": 1.0,
+    "lookahead_s": 30.0,
+    "profile_samples": 128,
+    "minimum_samples": 4,
+    "minimum_prefill_tokens": 256,
+    "context_aware": true,
+    "exit_minimum_slow_s": 0.0
+  },
+  "max_inflight_per_program": 2304,
+  "root_deadline_s": 30.0,
+  "root_waiting_room_s": 4.0,
+  "late_sort_s": 7200.0,
+  "diagnostics": false,
+  "selection_trace": false,
+  "running_kv_observe": false,
+  "root_service_order": true,
+  "batch_priority": true,
+  "batch_restore": true,
+  "liveness_floor": true
+}

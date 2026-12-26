@@ -1,0 +1,187 @@
+{
+  "baseline": "pace-native-correctness-20261208-01",
+  "modules": [
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/pathwait_a24_gate.py",
+      "source_sha256": "25b32c101230e600e1a67a09bf66440d051f472983461681e5635651a6eee742",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/pathwait_a24_gate.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/pathwait_a24_gate.py",
+      "current_source_sha256": "8b64a45083e554215e11cb553e841c7a2748fad6592660f623436c96aacedbad"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/waiting_pool_gate.py",
+      "source_sha256": "ae0b428c63dd728808e7602fdac7d8942be5c4c5c445bdae2930cd3eb4cb6773",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/waiting_pool_gate.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/waiting_pool_gate.py",
+      "current_source_sha256": "ec3c24115ac7e4e2fe2f36ed2631e6b4ac68bbc69568ccc36675925800e5d3be"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/restore_cost_gate.py",
+      "source_sha256": "61569534b1169a043f21bab5de89e6cb665826e752308623fe7929eb59cafcb5",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/restore_cost_gate.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/restore_cost_gate.py",
+      "current_source_sha256": "b63df5477aa24a07456420534315b4eded88d899bfb7bbf61fca685352c4571a"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/root_service_order.py",
+      "source_sha256": "9731709b64a1dce8d6ba61ebc7bc7621029065772cbddeccdafb550cec31c808",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/root_service_order.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/root_service_order.py",
+      "current_source_sha256": "88156ecec9c947d66f0dea1367ede9b09a9f9798cadf266f0496763c17953410"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/diagnostics.py",
+      "source_sha256": "ab19a3bfae8296c603618fe5c50e7a3d52359450d28a6410485ebe3fe2e09279",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/diagnostics.py",
+      "initial_copy_exact": true,
+      "current_destination": null,
+      "adaptation": "Removed unused vLLM scheduler attestation; native instance diagnostics remain in controller.",
+      "current_source_sha256": null
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/prefill_risk.py",
+      "source_sha256": "a72b33f13f2771b60c2660607261bb110558a62ab8badc2bcb1c30ec2454c714",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/prefill_risk.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/prefill_risk.py",
+      "current_source_sha256": "2f2dc822e75779f0e498f4693bca75caea192ce5ac5eb4e2a101756a9076c4c6"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/prefill_return_predictor.py",
+      "source_sha256": "c6c14fc06ed0b5886dba6e7255dea197eef078f5cfe422253f2e0e489ede0992",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/prefill_return_predictor.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/prefill_return_predictor.py",
+      "current_source_sha256": "d586bd4346c4685bec49f82f3d65e498511b5f257ce8b42d12515c92d00e833a"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/control_plane_repair.py",
+      "source_sha256": "1f4a87894cdfd879aa531f184b2e492d01afe682dd52b44af30e05e803931334",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/control_plane_repair.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/indexed_gate.py",
+      "adaptation": "Native indexed waiting gate; removed dynamic queue subtype, overflow and remote-KV compatibility.",
+      "current_source_sha256": "3009e5090f340d75808002a1219fcc035afe8b7ad148fd4f1cd68d007ddbbf3f"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/context_model.py",
+      "source_sha256": "2efe20be985658e5560005ba99a3cecec21d063dccec92dbb6fbe00b25929a98",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/context_model.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/context_model.py",
+      "current_source_sha256": "9d43daa6bb91bb83f14ae1d99c651d001022b9b77c60bd8df35b4c5e15829cd0"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/v3_exit.py",
+      "source_sha256": "617b73d063033621d7dd7546c063a6cd4fff1ad777d2ea31e38e77615d5f57ba",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/v3_exit.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/v3_exit.py",
+      "current_source_sha256": "da702ca109c099339becb2ddd0380a77f6764bf0bca0f7df62e237ecd95a27de"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/prefill_speed_signal.py",
+      "source_sha256": "9d74d3346c27fe8ad88cfa7c9135086959e13038969b292c86d388dfd43c5d82",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/prefill_speed_signal.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/prefill_speed_signal.py",
+      "current_source_sha256": "ae5ce733f74530e9a9dd01d27fb937869199bd4516293dd9a7f3ca4efab334b8"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/restore_cost_window.py",
+      "source_sha256": "f9014697cdacab7255360e749853b6be957900ec7fd05150406b9927ed5e568c",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/restore_cost_window.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/restore_cost_window.py",
+      "current_source_sha256": "8a293f7e0c18e57c860e04ee15ceab5a361707747a060525df5fa360487967b3"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/restore_cost_telemetry.py",
+      "source_sha256": "e837169520309791fd285e7343012efb675bd15224850aaaf1293a83b147498d",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/restore_cost_telemetry.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/restore_cost_telemetry.py",
+      "current_source_sha256": "d26be61778959d08da210aa68623e4d8446032d0a4d99a2836ffe708a2e76736"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/kv_utilization.py",
+      "source_sha256": "fd9d76cd6278cc0537dafe0ad08c3c3354f8f7dced80eae115bf85b9959208c4",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/kv_utilization.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/kv_utilization.py",
+      "current_source_sha256": "a3095ee91f80c31b8be64dee78a2063de3583ec074b1498c0d526a381f7fbe43"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/kv_demand_gate.py",
+      "source_sha256": "af9eccbfff6cd3b3eb41def0dc43055114d9956bb7514dceb54601bfe841c115",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/kv_demand_gate.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/kv_demand_gate.py",
+      "current_source_sha256": "5ffd6cc296adb9778f7719876bbc318545f09db457e384075f3232b44abc7038"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/batch_kv_restore.py",
+      "source_sha256": "548c8527e71566f1085f45e0a2ba962aeb9ea0ea397790bdbfd685fb375f780b",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/batch_kv_restore.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/batch_kv_restore.py",
+      "current_source_sha256": "295341fdcfc1210124e2d9d4c7beb1d84fccc6bda7b9bda74773fb6a22f0c573"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/batch_kv_priority.py",
+      "source_sha256": "e5d437db14cf8687854ab18ff148b7d549b2626ee0d01e5f89122f47b5be1719",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/batch_kv_priority.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/batch_kv_priority.py",
+      "current_source_sha256": "5e034698c54f42d3faf93ce92a46ff64eb6b5efbe40de72476eb0ae4309caef6"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/waiting_ratio_observation.py",
+      "source_sha256": "0c602a971adbe78bf732eab15f9173b7d511a2d1d9806adeeca6a6f64308791c",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/waiting_ratio_observation.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/waiting_ratio_observation.py",
+      "current_source_sha256": "1bffcba9528ec651cdff89ad3041180508d191f0a0224915ccafa24e4477f3a2"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/running_kv_observation.py",
+      "source_sha256": "f6624de044dc29232cf30b62d16a815f542b25f2313767d51212dab88110ee94",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/running_kv_observation.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/running_kv_observation.py",
+      "current_source_sha256": "cfe12e80451689022e7b39f41eb549cd2479e000684366b856a4b1a4c22139a3"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/selection_trace.py",
+      "source_sha256": "db6f8585493c108d7c50b2c0d2893cfbc67db52a7a84bc918c75255232cd1459",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/selection_trace.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/policy/selection_trace.py",
+      "current_source_sha256": "c6d1c7776b70888eed71c64edad6a39fee6a5dc9e0653f4a10a645bb215559bf"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/runtime/mars_policy_trace_runtime/request_ratio_gate.py",
+      "source_sha256": "0f0c1212c7209b796722490de4153a299cface8ff00f9fd32134ba862b5bf6b2",
+      "destination": "pypto-serving/pypto_serving/serving/pace/policy/request_ratio_gate.py",
+      "initial_copy_exact": true,
+      "current_destination": null,
+      "current_source_sha256": null,
+      "adaptation": "Removed inactive P2 request-ratio controller. Native terminal predicate retained in KVDemandGate._request_finished.",
+      "retained_behavior_destination": "pypto-serving/pypto_serving/serving/pace/policy/kv_demand_gate.py:KVDemandGate._request_finished"
+    },
+    {
+      "source": "PACE/runtime/shared_runtime/overlay/vllm/v1/core/sched/pathwait_srf.py",
+      "source_sha256": "b1ee0c128783c1699f71c85056d9228007f798657365a96f8e17457016d19578",
+      "destination": "pypto-serving/pypto_serving/serving/pace/pathwait.py",
+      "initial_copy_exact": true,
+      "current_destination": "pypto-serving/pypto_serving/serving/pace/pathwait.py",
+      "current_source_sha256": "49c27f4c7929f80f7636a21049af17c0ca5dba8284527026bac258a8a1bab069"
+    }
+  ],
+  "note": "Initial source hashes attest the initial copy only. Current destinations are adapted native code; Git history records changes.",
+  "cleanup": "pace-native-cleanup-20261208-01; original references unchanged; product copies are specialized to native current ratio mode."
+}

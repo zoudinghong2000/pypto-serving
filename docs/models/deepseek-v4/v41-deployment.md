@@ -76,6 +76,96 @@ The DSpark drafter retains its own ND expert weights. Prefill and mixed
 workers ignore this switch. Check the Decode startup log for
 `fused_moe=True packed_routed_weights=True` before benchmarking.
 
+### Experimental PACE scheduling for mixed A3 serving
+
+PACE groups related requests into programs. It tracks how long each dependency
+path has waited and uses that history, remaining prefill work and estimated KV
+demand to choose which programs can run. The ordinary scheduler remains the
+default. This adapter uses one engine and one scheduler for all local attention
+partitions. It rejects separate Prefill or Decode roles, speculative decoding and
+independent serving replicas. Start with TP4, DP4, EP16 and target-only decoding.
+
+Check model metadata and CLI settings without starting workers or loading
+weights. The example describes 16 logical devices. Actual page capacity becomes
+available only after worker initialization.
+
+```bash
+pypto-serving --model "$MODEL_DIR" --platform a2a3 \
+  --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 --tp 4 --dp 4 --ep 16 \
+  --max-model-len 8192 --max-num-seqs 16 --max-num-batched-tokens 4096 \
+  --block-size 128 --enable-prefix-caching --enable-dplb --async-scheduling \
+  --scheduler-policy pace --check-config
+```
+
+The controller starts lazily with worker-reported pool sizes. It estimates
+history demand in 128-token C1A pages and deduplicates shared physical page IDs
+across programs. Before placement, the allocator checks the known input,
+committed replay, local slots, window, C2A and C1A pages in the same partition.
+Prefill and decode retain separate homogeneous turns. A hot but occupied
+partition gets one retry before cold fallback. Long prefills retain the native
+chunk budget and alignment.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--scheduler-policy` | `native` | Select `pace` for the integrated scheduler. `SCHEDULER_POLICY` can supply the default. |
+| `--max-queued-requests` | 64 | Cap waiting requests including unreleased roots. Zero removes the limit. |
+| `--queue-timeout-s` | 0 | Deadline before first admission. Zero disables it. |
+| `--execution-timeout-s` | 0 | Deadline from first dispatch, including later pauses. Zero disables it. Both deadlines are checked at scheduling boundaries. |
+| `--kv-admission-budget-tokens` | 0 | Aggregate controller budget in multiples of 128 tokens. Zero uses reported C1A capacity. Physical limits always apply. |
+| `--kv-offload-bytes` | 0 | Native shared DDR capacity in bytes. Enable prefix caching for this path. |
+| `--pace-max-stores` | 0 | Upper bound on concurrent STORE pages. Zero keeps native batching. |
+| `--lazy-min-restore-gain-tokens` | 0 | Minimum additional logical prefix coverage before starting a DDR restore. |
+| `--pace-diagnostics` | off | Enable detailed observations for short experiments. Trace storage may grow with the run. |
+
+Ordinary Chat and Completion requests have independent, automatically retired
+programs. A workflow sends the following extra fields to `/v1/chat/completions`.
+
+```json
+{
+  "messages": [{"role": "user", "content": "Plan one lookup."}],
+  "job_id": "agent7",
+  "this_func_call": "root",
+  "parent_func_calls": [],
+  "cache_salt": "r1:agent7"
+}
+```
+
+Submit each child after all listed parents have succeeded. Use a unique
+`this_func_call` and set `parent_func_calls` to the direct parent IDs. The
+optional `last_func_call` and `is_last_step` fields carry annotations. Explicitly
+terminate the program even if `is_last_step` is true. The portion of `cache_salt`
+before the first colon is the run ID. The full salt and
+`X-PyPTO-Cache-Namespace` scope both device and host cache keys. Treat these
+client-provided values as cache routing hints. Deploy a trusted service
+boundary for tenant authentication.
+
+Configure `BENCH_ENGINE_TOKEN` privately on the server. These controls require
+`Authorization: Bearer <token>` and are registered only for PACE.
+
+| Method and path | Example body or result |
+| --- | --- |
+| `POST /internal/benchmark/root-room` | `{"programs":["r1:agent7"],"interval_s":4}` sets the release interval while drained. Use `{"programs":[],"interval_s":0}` for immediate release. |
+| `POST /internal/benchmark/program-terminal` | `{"run_id":"r1","program_id":"agent7"}` retires workflow metadata after completion. |
+| `POST /internal/benchmark/abort-run` | `{"run_id":"r1"}` cancels queued and active requests through the engine. |
+| `GET /internal/benchmark/pace` | Controller state and source/configuration fingerprints. This may include program IDs. |
+
+The default root release interval is four seconds for explicit workflows.
+`/metrics/json` contains a `pace` object. `/metrics` contains `pypto_pace_*`
+series. Logical DDR gain, physical copy volume, lost prefix coverage and
+replayed tokens have separate counters. Use the native DDR trace to study
+transfer timing. The imported policy thresholds still require calibration on A3.
+
+On preemption the adapter retains committed IDs, optionally publishes complete
+private history pages under request-specific keys, then frees native ownership.
+After a hit, A3 rebuilds the last 128 tokens of the 256-token-aligned prefix
+and processes the remaining suffix. Missing pages lead to recomputation.
+Constrained generation and externally owned cache state remain protected.
+The native worker preserves a seeded host sampler across a PACE pause. Hardware
+numerics, transfer ordering and speed require independent device validation.
+
+To run the CPU-only tests with synthetic responses and copy completions, use
+`python -m pytest -q tests/unit/serving/sched/test_pace_a3.py`.
+
 ## DeepSeek V4.1 Flash on Ascend A5
 
 Use separate Prefill and Decode hosts in the same SuperPoD and set

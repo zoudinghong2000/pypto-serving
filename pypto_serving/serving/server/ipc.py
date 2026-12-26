@@ -146,6 +146,8 @@ class StepCommand(msgspec.Struct, tag="step"):
     # Monotonic step counter, echoed back on StepResult. Cheap ordering guard for
     # the pipelined loop (the worker is FIFO, so results must return in order).
     step_id: int = 0
+    # A PACE pause frees the device slot but keeps the committed CPU random stream.
+    retain_sampler_ids: tuple[str, ...] = ()
 
 
 class ShutdownCommand(msgspec.Struct, tag="shutdown"):

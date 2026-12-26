@@ -1089,6 +1089,7 @@ class WorkerProcess:
         """Return whether finished-request release can run on the FIFO output lane."""
         if not (
             cmd.finished_request_ids
+            and not cmd.retain_sampler_ids
             and self._can_split_decode_output(cmd, prepared)
             and bool(getattr(self.executor, "supports_async_finished_release", False))
         ):
@@ -1280,6 +1281,7 @@ class WorkerProcess:
         released = self._release_finished_request_state(
             cmd.finished_request_ids,
             expected_cache_entries=expected_cache_entries,
+            retain_sampler_ids=cmd.retain_sampler_ids,
         )
         self._publish_release(released, cmd.step_id)
         for new_request in cmd.new_requests:
@@ -1315,6 +1317,7 @@ class WorkerProcess:
         request_ids: list[str],
         *,
         expected_cache_entries: dict[str, object] | None = None,
+        retain_sampler_ids: tuple[str, ...] = (),
     ) -> list[str]:
         """Release executor and worker mirrors after older device work is safe."""
         if not request_ids:
@@ -1340,7 +1343,7 @@ class WorkerProcess:
                 "release_requests",
                 None,
             )
-            if callable(release_sampler):
+            if callable(release_sampler) and req_id not in retain_sampler_ids:
                 release_sampler([req_id])
             released.append(req_id)
         return released

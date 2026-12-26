@@ -55,6 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True, help="Path to the model directory.")
     parser.add_argument("--served-model-name", default=None, help="Model name used in the API. Defaults to the model directory name.")
 
+    parser.add_argument("--check-config", action="store_true",
+                        help="Validate serving configuration and print its metadata without starting workers.")
+
     # Backend and device
     parser.add_argument("--backend", default="npu", choices=sorted(_VALID_BACKENDS), help="Inference backend (default: npu).")
     parser.add_argument("--platform", default="a2a3", help="NPU platform (default: a2a3).")
@@ -269,6 +272,38 @@ def build_parser() -> argparse.ArgumentParser:
             "chunk may be smaller (default: 2048, or per-DP --max-num-batched-tokens "
             "for DeepSeek V4.1). Ignored by PD decode nodes."
         ),
+    )
+    parser.add_argument(
+        "--scheduler-policy", choices=("native", "pace"), default=os.getenv("SCHEDULER_POLICY", "native"),
+        help="Opt into program-aware scheduling for non-speculative DeepSeek V4.1 A3 mixed serving.",
+    )
+    parser.add_argument(
+        "--max-queued-requests", type=int, default=os.getenv("PYPTO_MAX_QUEUED_REQUESTS", "64"),
+        help="PACE waiting request cap, including unreleased roots (0 for unlimited).",
+    )
+    parser.add_argument(
+        "--queue-timeout-s", type=float, default=os.getenv("PYPTO_QUEUE_TIMEOUT_S", "0"),
+        help="PACE deadline for initial admission in seconds (0 disables).",
+    )
+    parser.add_argument(
+        "--execution-timeout-s", type=float, default=os.getenv("PYPTO_EXECUTION_TIMEOUT_S", "0"),
+        help="PACE request deadline after first dispatch in seconds (0 disables).",
+    )
+    parser.add_argument(
+        "--kv-admission-budget-tokens", type=int, default=0,
+        help="PACE aggregate decision budget in 128-token pages (0 uses worker-reported capacity).",
+    )
+    parser.add_argument(
+        "--pace-diagnostics", action="store_true",
+        help="Capture detailed PACE controller diagnostics for short experiments.",
+    )
+    parser.add_argument(
+        "--lazy-min-restore-gain-tokens", type=int, default=0,
+        help="PACE minimum additional history coverage for a new DDR restore (default: 0).",
+    )
+    parser.add_argument(
+        "--pace-max-stores", type=int, default=0,
+        help="Limit concurrent A3 DDR STORE pages under PACE (0 uses native copy batching).",
     )
     parser.add_argument(
         "--enable-dplb", action=argparse.BooleanOptionalAction, default=False,
@@ -710,6 +745,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.generate_config and "max_new_tokens" in args.generate_config
             else config.default_chat_max_new_tokens
         )
+
+    if args.check_config:
+        runtime = config.runtime_config
+        print(json.dumps({
+            "executor": config.executor_cls, "scheduler_policy": config.scheduler_policy,
+            "max_num_seqs": config.max_num_running_reqs,
+            "async_scheduling": config.resolve_async_scheduling(),
+            "num_speculative_tokens": runtime.num_speculative_tokens,
+            "prefix_cache": config.enable_prefix_cache, "dplb": config.enable_dplb,
+            "offload_bytes": runtime.kv_offload_bytes,
+            "per_partition_budget": runtime.max_num_batched_tokens_per_partition,
+            "groups": {g.name: {"partitions": g.num_partitions, "tokens_per_page": g.spec.token_capacity,
+                                "slots_per_partition": g.max_requests_per_partition}
+                       for g in runtime.kv_cache_groups},
+            "worker_started": False,
+        }, sort_keys=True))
+        return 0
 
     if args.pd_role:
         from pypto_serving.pd.integration import run

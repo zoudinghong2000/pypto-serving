@@ -162,6 +162,14 @@ class EngineConfig:
     # are supported: the scheduler optimistically reserves the upper bound of
     # tokens per step and subtracts the shortfall once the worker replies.
     async_scheduling: bool | None = None
+    scheduler_policy: str = "native"
+    pace_max_queued: int = 64
+    pace_queue_timeout_s: float = 0.0
+    pace_execution_timeout_s: float = 0.0
+    pace_admission_tokens: int = 0
+    pace_max_stores: int = 0
+    pace_min_gain: int = 0
+    pace_diagnostics: bool = False
 
     def resolve_dplb(self) -> bool:
         """Keep existing count balancing unless KV-aware admission is requested."""
@@ -334,6 +342,28 @@ class ReplicaEngineCore:
             enable_prefix_cache=self.config.enable_prefix_cache,
             enable_dplb=self.config.resolve_dplb(),
         )
+        if self.config.scheduler_policy == "pace":
+            if (self.config.executor_cls != "PyptoDeepSeekV41A3Executor" or runtime.num_speculative_tokens
+                    or getattr(self.config.parallel_config, "num_replicas", 1) != 1
+                    or scheduler_factory is not Scheduler):
+                raise ValueError("PACE requires the integrated DeepSeek V4.1 A3 non-speculative scheduler")
+            from functools import partial
+
+            from pypto_serving.serving.pace.adapter import PaceConfig, PaceScheduler
+
+            scheduler_factory = partial(
+                PaceScheduler, max_queued=self.config.pace_max_queued,
+                pace_config=PaceConfig(diagnostics=self.config.pace_diagnostics,
+                                       selection_trace=self.config.pace_diagnostics,
+                                       running_kv_observe=self.config.pace_diagnostics),
+                min_gain=self.config.pace_min_gain,
+                queue_timeout_s=self.config.pace_queue_timeout_s,
+                execution_timeout_s=self.config.pace_execution_timeout_s,
+                admission_tokens=self.config.pace_admission_tokens,
+                max_stores=self.config.pace_max_stores,
+            )
+        elif self.config.scheduler_policy != "native":
+            raise ValueError("Unknown scheduler policy")
         self._cache_tiering = None
         if runtime.kv_offload_bytes < 0:
             raise ValueError("DDR offload capacity must not be negative")
@@ -773,6 +803,7 @@ class ReplicaEngineCore:
         prompt_token_ids: Sequence[int] | None = None,
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
+        pace_call=None,
     ) -> AsyncGenerator[TokenOutput, None]:
         """Add a request and yield token outputs as they are generated."""
         if getattr(self, "_executor_fatal_error", None) is not None:
@@ -800,6 +831,8 @@ class ReplicaEngineCore:
                 top_k=config.top_k,
                 seed=config.seed,
                 constraint_spec=constraint_spec,
+                pace_call=pace_call,
+                pace_wait_delivery=pace_call is not None and not pace_call.ephemeral,
             )
 
             if request_id in self._request_contexts:
@@ -858,6 +891,9 @@ class ReplicaEngineCore:
                         raise RuntimeError(
                             f"worker request release timed out ({self._step_timeout:g}s)"
                         ) from exc
+                    if getattr(request, "pace_wait_delivery", False):
+                        success = output.finish_reason in {"FINISHED_STOP", "FINISHED_EOS", "FINISHED_LENGTH"}
+                        self.scheduler.delivery_result(request, success)
                     finished_normally = True
                     self._request_contexts.pop(request_id, None)
                     e2e = time.time() - request.arrival_time
@@ -871,6 +907,8 @@ class ReplicaEngineCore:
                     break
                 yield output
         finally:
+            if not finished_normally and getattr(request, "pace_wait_delivery", False):
+                self.scheduler.delivery_result(request, False)
             # Only cancellation/disconnect needs cleanup here. On normal
             # completion the request already finished in the scheduler and
             # _process_step_output already scheduled the worker free, so
@@ -1078,8 +1116,12 @@ class ReplicaEngineCore:
             logger.warning("request %s rejected during scheduling: %s", request_id, reason)
             ctx = self._request_contexts.get(request_id)
             if ctx is not None:
+                if getattr(getattr(ctx, "request", None), "pace_call", None):
+                    self._schedule_detok_release(request_id)
                 ctx.queue.put_nowait(ValueError(reason))
-            if request_id in self._worker_known_req_ids:
+            if request_id in self._worker_known_req_ids or (
+                getattr(getattr(ctx, "request", None), "pace_call", None) and ctx.request.output_token_ids
+            ):
                 self._schedule_worker_free(request_id)
         self._record_scheduler_stats(scheduler_output)
         # Preempted requests must release their worker-side cache / device slots;
@@ -1283,6 +1325,14 @@ class ReplicaEngineCore:
                 req_cache[name] = list(copied)
         return full_groups, delta_groups
 
+    def _retain_sampler_ids(self, finished_ids):
+        if not finished_ids or getattr(getattr(self, "config", None), "scheduler_policy", None) != "pace":
+            return ()
+        # Includes a same-command re-registration. Terminal/aborted IDs have
+        # already been removed by the scheduler, so their RNGs are always freed.
+        return tuple(rid for rid in finished_ids if (req := self.scheduler.requests.get(rid)) is not None
+                     and req.seed is not None and req.temperature > 0 and req.output_token_ids)
+
     def _build_step_command(
         self,
         scheduler_output: SchedulerOutput,
@@ -1420,6 +1470,7 @@ class ReplicaEngineCore:
             prefill_requests=prefill_requests,
             decode_requests=decode_requests,
             finished_request_ids=finished_ids,
+            retain_sampler_ids=self._retain_sampler_ids(finished_ids),
             step_id=step_id,
         )
 
@@ -1457,6 +1508,7 @@ class ReplicaEngineCore:
             prefill_requests=[],
             decode_requests=[],
             finished_request_ids=finished_ids,
+            retain_sampler_ids=self._retain_sampler_ids(finished_ids),
             step_id=self._step_counter,
         )
         try:
@@ -2321,6 +2373,7 @@ class AsyncLLMEngine:
         *,
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
+        pace_call=None,
     ) -> AsyncGenerator[TokenOutput, None]:
         arrival_monotonic = time.monotonic()
         if len(prompt) >= 4096:
@@ -2368,6 +2421,10 @@ class AsyncLLMEngine:
         try:
             core = self._cores[replica_idx]
             request_options = {}
+            if pace_call is not None:
+                if self.config.scheduler_policy != "pace":
+                    raise ValueError("PACE call requires --scheduler-policy pace")
+                request_options["pace_call"] = pace_call
             if output_parser_spec is not None:
                 request_options["output_parser_spec"] = output_parser_spec
             if constraint_spec is not None:

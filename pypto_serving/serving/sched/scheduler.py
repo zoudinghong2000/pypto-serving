@@ -194,6 +194,9 @@ class Request:
     cache_reservation_id: str = ""
     requires_initial_step: bool = False
     num_replay_tokens: int = 0
+    pace_call: object | None = field(default=None, repr=False, compare=False)
+    pace_wait_delivery: bool = field(default=False, repr=False, compare=False)
+    cache_namespace: bytes = field(default=b"", repr=False, compare=False)
     single_prefill_prefix_retried: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
@@ -203,6 +206,11 @@ class Request:
     @property
     def num_prefill_tokens(self) -> int:
         return self.num_prompt_tokens + self.num_replay_tokens
+
+    @property
+    def prefix_input_tokens(self) -> int:
+        """PACE may privately checkpoint complete pages of a committed continuation."""
+        return self.num_prefill_tokens if self.pace_call is not None else self.num_prompt_tokens
 
     @property
     def prefill_token_ids(self) -> list[int]:
@@ -346,7 +354,8 @@ class Scheduler:
                     replay_tokens=self.config.speculative_prefix_cache_replay_tokens,
                 )
                 request.group_block_hashes = self.kv_cache_manager.compute_group_block_hashes(
-                    request.prompt_token_ids
+                    request.prompt_token_ids,
+                    **({"namespace": request.cache_namespace} if request.cache_namespace else {}),
                 )
             else:
                 request.block_hashes = self.kv_cache_manager.compute_block_hashes(
@@ -698,8 +707,8 @@ class Scheduler:
 
             # A full hit still replays one token, subject to the same batch
             # limits as a cold request; it must not bypass a blocked partition.
-            if request.num_computed_tokens >= request.num_prompt_tokens:
-                request.num_computed_tokens = max(0, request.num_prompt_tokens - 1)
+            if request.num_computed_tokens >= request.prefix_input_tokens:
+                request.num_computed_tokens = max(0, request.prefix_input_tokens - 1)
 
             def _select_cold_partition() -> tuple[int | None, int]:
                 if partition_token_budgets is None:
@@ -715,7 +724,7 @@ class Scheduler:
                         continue
                     if self.kv_cache_manager.can_ensure_group_blocks(
                         request.request_id,
-                        request.num_computed_tokens + candidate_new,
+                        self._admission_tokens(request, candidate_new),
                         partition=part,
                     ):
                         candidates[part] = candidate_new
@@ -830,6 +839,9 @@ class Scheduler:
         output.num_prefill_tokens += num_new
         return True
 
+    def _admission_tokens(self, request: Request, num_new: int) -> int:
+        return request.num_computed_tokens + num_new
+
     def _can_admit_waiting(self) -> bool:
         return True
 
@@ -841,6 +853,9 @@ class Scheduler:
 
     def _stop_after_waiting_admission(self, *, bypassed: bool) -> bool:
         return False
+
+    def _use_tiering(self, request) -> bool:
+        return self.kv_cache_manager.tiering is not None
 
     def _prepare_waiting_group(self, request, token_budget, partition_token_budgets):
         if not self.config.enable_prefix_cache:
@@ -881,9 +896,9 @@ class Scheduler:
 
         prefill_target = target if cache.enable_dplb or single_dispatch else None
         candidate_filter = fits_batch_budget if needs_prefix else None
-        if cache.tiering is not None:
+        if self._use_tiering(request):
             ready, partition = cache.tiering.prepare(
-                request.request_id, request.group_block_hashes, request.num_prompt_tokens,
+                request.request_id, request.group_block_hashes, request.prefix_input_tokens,
                 maximum=request.group_checkpoint_boundary,
                 prefill_target=prefill_target, probe_slot_blocked_prefixes=probe_blocked,
                 candidate_filter=candidate_filter,
@@ -1026,7 +1041,7 @@ class Scheduler:
             if self._requires_single_prefill_dispatch() and needed > limit:
                 return 0
         scheduled = max(0, min(needed, limit, self.config.max_seq_len - start))
-        if is_prefill and start + scheduled < request.num_prompt_tokens:
+        if is_prefill and start + scheduled < request.prefix_input_tokens:
             # A replay can start halfway through a shared page. Align the
             # publication boundary while preserving an arbitrary final tail.
             alignment = self.config.prefill_chunk_alignment
@@ -1582,7 +1597,10 @@ class Scheduler:
         if not candidates:
             return None
         victim = max(candidates, key=lambda r: r.arrival_time)
+        return self._preempt_request(victim, scheduled_req_ids, num_scheduled_tokens, output)
 
+    def _preempt_request(self, victim, scheduled_req_ids, num_scheduled_tokens, output):
+        """Return native pages and restart from confirmed tokens only."""
         returned_tokens = 0
         if victim.request_id in scheduled_req_ids:
             scheduled_req_ids.discard(victim.request_id)

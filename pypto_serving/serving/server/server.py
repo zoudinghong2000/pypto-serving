@@ -51,7 +51,7 @@ logger = logging.getLogger(__name__)
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 try:
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request as HTTPRequest
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse, Response, StreamingResponse
     from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
@@ -347,6 +347,13 @@ class ChatDelta(ChatMessage):
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    job_id: str | None = None
+    this_func_call: str | None = None
+    parent_func_calls: list[str] | None = None
+    last_func_call: str | None = None
+    is_last_step: bool | None = None
+    cache_salt: str | None = Field(default=None, max_length=1024)
+
     model: str = ""
     messages: list[ChatMessage]
     max_tokens: int | None = None
@@ -504,7 +511,24 @@ class ServingServer:
             },
         )
 
+    @property
+    def _pace_enabled(self):
+        return getattr(getattr(self.engine, "config", None), "scheduler_policy", None) == "pace"
+
+    def _pace_call(self, request_id, body, http_request):
+        if self._pace_enabled:
+            from pypto_serving.serving.pace.http import parse_call
+            return parse_call(self.engine, request_id, body, http_request)
+        if body is not None and body.model_fields_set.intersection({
+            "job_id", "this_func_call", "parent_func_calls", "last_func_call", "is_last_step", "cache_salt",
+        }):
+            raise ValueError("PACE metadata requires --scheduler-policy pace")
+        return None
+
     def _register_routes(self) -> None:
+        if self._pace_enabled:
+            from pypto_serving.serving.pace.http import register
+            register(self.app, self.engine)
         self.app.add_api_route("/health", self._health, methods=["GET"])
         self.app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         self.app.add_api_route("/v1/completions", self._completions, methods=["POST"], response_model=None)
@@ -534,13 +558,20 @@ class ServingServer:
         })
 
     async def _metrics(self) -> Response:
+        content = self.engine.metrics.render_prometheus()
+        if self._pace_enabled:
+            from pypto_serving.serving.pace.http import render_metrics
+            content += "\n" + render_metrics(self.engine.scheduler.metrics())
         return Response(
-            content=self.engine.metrics.render_prometheus(),
+            content=content,
             media_type="text/plain; version=0.0.4",
         )
 
     async def _metrics_json(self) -> JSONResponse:
-        return JSONResponse(self.engine.metrics.snapshot())
+        snapshot = self.engine.metrics.snapshot()
+        if self._pace_enabled:
+            snapshot = {**snapshot, "pace": self.engine.scheduler.metrics()}
+        return JSONResponse(snapshot)
 
     async def _start_profile(self) -> Response:
         async with self._profile_lock:
@@ -654,12 +685,15 @@ class ServingServer:
         # benchmark clients work by default, while honoring explicit include_usage.
         return True if request.stream_options is None else request.stream_options.include_usage
 
-    async def _completions(self, request: CompletionRequest) -> StreamingResponse | JSONResponse:
+    async def _completions(
+        self, request: CompletionRequest, http_request: HTTPRequest = None,
+    ) -> StreamingResponse | JSONResponse:
         request_id = f"cmpl-{uuid.uuid4().hex[:8]}"
         _, config = self.prepare_completion(request)
-        return await self.completion_response(request_id, request, config)
+        call = self._pace_call(request_id, None, http_request)
+        return await self.completion_response(request_id, request, config, pace_call=call)
 
-    async def completion_response(self, request_id, request, config):
+    async def completion_response(self, request_id, request, config, *, pace_call=None):
         with profile_span(
             "http.completions",
             cat="request",
@@ -672,6 +706,7 @@ class ServingServer:
                         request.prompt,
                         config,
                         request.model or self.model_id,
+                        pace_call=pace_call,
                         include_usage=self._stream_include_usage(request),
                     ),
                     media_type="text/event-stream",
@@ -680,7 +715,9 @@ class ServingServer:
             full_text = ""
             finish_reason = ""
             usage = None
-            async for output in self.engine.add_request(request_id, request.prompt, config):
+            async for output in self.engine.add_request(
+                request_id, request.prompt, config, **({"pace_call": pace_call} if pace_call else {}),
+            ):
                 if output.text:
                     full_text = output.text
                 if output.finished:
@@ -787,12 +824,19 @@ class ServingServer:
 
         return prompt, config, output_parser_spec, constraint_spec
 
-    async def _chat_completions(self, request: ChatCompletionRequest) -> StreamingResponse | JSONResponse:
+    async def _chat_completions(
+        self, request: ChatCompletionRequest, http_request: HTTPRequest = None,
+    ) -> StreamingResponse | JSONResponse:
         request_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
+        call = self._pace_call(request_id, request, http_request)
         prompt, config, output_parser_spec, constraint_spec = await self.prepare_chat(request)
-        return await self.chat_response(request_id, request, prompt, config, output_parser_spec, constraint_spec)
+        return await self.chat_response(
+            request_id, request, prompt, config, output_parser_spec, constraint_spec, pace_call=call,
+        )
 
-    async def chat_response(self, request_id, request, prompt, config, output_parser_spec, constraint_spec):
+    async def chat_response(
+        self, request_id, request, prompt, config, output_parser_spec, constraint_spec, *, pace_call=None,
+    ):
         with profile_span(
             "http.chat_completions",
             cat="request",
@@ -807,6 +851,7 @@ class ServingServer:
                         request.model or self.model_id,
                         output_parser_spec=output_parser_spec,
                         constraint_spec=constraint_spec,
+                        pace_call=pace_call,
                         parallel_tool_calls=request.parallel_tool_calls,
                         include_usage=self._stream_include_usage(request),
                     ),
@@ -824,6 +869,7 @@ class ServingServer:
                 config,
                 output_parser_spec=output_parser_spec,
                 **({"constraint_spec": constraint_spec} if constraint_spec else {}),
+                **({"pace_call": pace_call} if pace_call else {}),
             ):
                 if output.text:
                     full_text = output.text
@@ -869,11 +915,14 @@ class ServingServer:
         model: str,
         *,
         include_usage: bool = True,
+        pace_call=None,
     ):
         with profile_span("http.stream_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
             chunk_times = [] if os.environ.get("PYPTO_SERVING_DECODE_METRICS_DIR") else None
-            async for output in self.engine.add_request(request_id, prompt, config):
+            async for output in self.engine.add_request(
+                request_id, prompt, config, **({"pace_call": pace_call} if pace_call else {}),
+            ):
                 delta = output.text[len(prev_text):] if output.text else ""
                 prev_text = output.text or prev_text
                 finish_reason = self._map_finish_reason(output.finish_reason) if output.finished else None
@@ -926,12 +975,14 @@ class ServingServer:
         constraint_spec: ConstraintSpec | None = None,
         parallel_tool_calls: bool = True,
         include_usage: bool = True,
+        pace_call=None,
     ):
         # Once SSE headers have been sent, request-local parser failures must be
         # reported in the stream. Cancellation still propagates to engine cleanup.
         chunks = self._stream_chat_chunks(
             request_id, prompt, config, model, output_parser_spec=output_parser_spec,
             constraint_spec=constraint_spec,
+            pace_call=pace_call,
             parallel_tool_calls=parallel_tool_calls,
             include_usage=include_usage,
         )
@@ -955,6 +1006,7 @@ class ServingServer:
         constraint_spec: ConstraintSpec | None,
         parallel_tool_calls: bool,
         include_usage: bool = True,
+        pace_call=None,
     ):
         with profile_span("http.stream_chat_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
@@ -965,6 +1017,7 @@ class ServingServer:
                 config,
                 output_parser_spec=output_parser_spec,
                 **({"constraint_spec": constraint_spec} if constraint_spec else {}),
+                **({"pace_call": pace_call} if pace_call else {}),
             )
             async with contextlib.aclosing(outputs):
                 async for output in outputs:

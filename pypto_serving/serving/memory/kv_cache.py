@@ -509,9 +509,8 @@ class KvCacheManager:
             self.free_queue.append(block)
 
     @staticmethod
-    def _iter_token_block_hashes(token_ids: list[int], block_size: int):
+    def _iter_token_block_hashes(token_ids: list[int], block_size: int, *, parent_hash: bytes = NONE_HASH):
         """Yield chained hashes for full ``block_size`` token chunks."""
-        parent_hash = NONE_HASH
         num_full_blocks = len(token_ids) // block_size
         for i in range(num_full_blocks):
             start = i * block_size
@@ -890,6 +889,7 @@ class KvCacheManager:
         token_ids: list[int],
         *,
         group_names: tuple[str, ...] | None = None,
+        namespace: bytes = b"",
     ) -> dict[str, list[bytes]]:
         """Compute full-page prefix hashes independently for every cache group."""
         selected = (tuple(name for name, pool in self._group_pools.items() if pool.spec.prefix_cacheable)
@@ -910,11 +910,14 @@ class KvCacheManager:
                 if pool.spec.is_eagle_group
                 else self._iter_token_block_hashes
             )
+            if namespace and pool.spec.is_eagle_group:
+                raise ValueError("Namespaced cache keys require unshifted history groups")
             group_hashes = [
                 block_hash
                 for _, block_hash in iterator(
                     token_ids,
                     pool.spec.spec.token_capacity,
+                    **({"parent_hash": namespace} if namespace else {}),
                 )
             ]
             computed_by_kind[kind] = group_hashes

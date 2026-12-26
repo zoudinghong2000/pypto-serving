@@ -57,6 +57,7 @@ class CacheTier:
         self.trace = trace
         self.notify = notify
         self.on_store = None
+        self.store_limit = 0
         self.counters = dict(stored_bytes=0, loaded_bytes=0, evicted_bytes=0, stores=0, loads=0)
 
     def capture(self, key, source, size, lease, *, charge=None):
@@ -249,6 +250,8 @@ class CacheTier:
                                 max_source_pin_age_ns=max_pin_age_ns)
             self._reap_retired()
             while self.queued and not self.closing:
+                if self.store_limit and len(self.inflight) >= self.store_limit:
+                    break
                 page = self.queued[0]
                 if (self.used + page.charge > self.capacity
                         or not self.backend.reserve(page.handle, page.source)):
