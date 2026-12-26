@@ -1,6 +1,8 @@
 # DeepSeek V4.1 Flash Deployment
 
-This page documents Prefill/Decode disaggregated deployment for DeepSeek V4.1 Flash. See [Prefill/decode disaggregation](../../user-guide/pd-disaggregation.md) for the shared PD mechanism, configuration and lifecycle.
+This page covers disaggregated deployment and single-node PACE scheduling for
+DeepSeek V4.1 Flash. See [Prefill/decode disaggregation](../../user-guide/pd-disaggregation.md)
+for the shared PD mechanism, configuration and lifecycle.
 
 ## DeepSeek V4.1 Flash on A3
 
@@ -85,6 +87,80 @@ default. This adapter uses one engine and one scheduler for all local attention
 partitions. It rejects separate Prefill or Decode roles, speculative decoding and
 independent serving replicas. Start with TP4, DP4, EP16 and target-only decoding.
 
+#### Test one dedicated A3 node
+
+Use the [A3 runtime installation](../../get-started/installation.md), the
+matching `pypto-lib` submodule and a local Ascend W8A8_DYNAMIC checkpoint.
+Run from the checkout root in the prepared Python environment. The launcher
+uses this checkout first and accepts a custom `PYPTO_LIB_ROOT`. With no
+override it uses the bundled `pypto-lib`. Set `--devices` or `TASK_DEVICE` to
+16 distinct comma-separated IDs. The fallback is 0 through 15.
+
+```bash
+export MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-W8A8
+python examples/pace_a3.py check
+```
+
+The check parses the actual serving configuration, looks for the kernel,
+checkpoint files and Python modules, and starts no workers. Use
+`check --config-only` for a metadata-only check with just the model
+`config.json` and serving configuration dependencies. Neither check tests
+the driver, device availability, weight contents or physical memory capacity.
+For mixed V4.1 A3, `--max-num-seqs 16` means four slots in each of four
+partitions. The 4096-token step budget applies to each partition.
+
+The next commands launch real workers and need exclusive use of the selected
+devices. Use a fresh output directory for each run.
+
+```bash
+python examples/pace_a3.py smoke --output-dir smoke-01
+python examples/pace_a3.py compare --programs 32 --concurrency 16 --prefix-words 2048 \
+  --max-tokens 64 --timeout 600 --output-dir compare-01
+```
+
+The launcher binds to loopback, generates a temporary control credential,
+waits for health, runs the client and stops its own process group. The
+startup timeout defaults to 1800 seconds. Use `--startup-timeout` for
+longer compilation. The smoke test uses the four-second root room.
+The comparison runs fresh native and PACE servers sequentially, with
+immediate release for both by default. Pass `--root-interval 4` to measure
+PACE batching separately. The dedicated PACE server has no queue cap and
+uses client-side request timeouts. Keep these settings local to tests.
+
+Each program submits one root, two children and one join using fixed
+dialogue histories. This makes inputs repeatable across schedulers. The
+test checks valid responses and workflow dependencies. It does not evaluate
+answer quality or reproduce an AgentX benchmark. A smoke pass has four
+successful calls, one completed program and an empty `errors` array.
+Check `launch.json`, each policy's log and JSON report, `controller.json`
+and the final `summary.json`. The report gives end-to-end latency percentiles
+and client completion tokens per elapsed second, including waiting time.
+The histogram deltas under `ttft` and `tpot` are counts and sums.
+Detailed diagnostics can contain program IDs. Keep artifacts local.
+
+To exercise demand gating with a smaller logical budget, try a separate
+pressure run. The limits below affect the controller and leave the physical
+page allocator unchanged. Signal activation depends on sustained conditions.
+
+```bash
+python examples/pace_a3.py smoke --programs 64 --concurrency 32 --prefix-words 3072 \
+  --max-tokens 128 --timeout 900 --root-interval 0 --kv-admission-budget-tokens 32768 \
+  --pace-diagnostics --output-dir pressure-01
+```
+
+DDR is disabled by default. After sizing the
+[host memory pool](../../user-guide/kv-cache-offload.md), add
+`--kv-offload-bytes "$DDR_BYTES"` to a separate test. In a comparison both
+servers use the same instance-wide physical budget. A successful run alone
+does not imply that pages were evicted or restored. Inspect DDR bytes,
+`restore_requests`, `restored_prefix_gain_tokens` and `lost_prefix_tokens`.
+For independent client use on an idle dedicated server, run
+`python examples/pace_a3_client.py --policy pace` with the same
+`BENCH_ENGINE_TOKEN` as the server. This changes the instance-wide root
+room until it is reconfigured or the server restarts.
+
+#### Manual configuration and HTTP protocol
+
 Check model metadata and CLI settings without starting workers or loading
 weights. The example describes 16 logical devices. Actual page capacity becomes
 available only after worker initialization.
@@ -99,7 +175,9 @@ pypto-serving --model "$MODEL_DIR" --platform a2a3 \
 
 The controller starts lazily with worker-reported pool sizes. It estimates
 history demand in 128-token C1A pages and deduplicates shared physical page IDs
-across programs. Before placement, the allocator checks the known input,
+across programs. Before placement, a shared prefix can look reusable for
+more requests than its home partition can hold. The estimate is refreshed
+as placement changes. The allocator checks the known input,
 committed replay, local slots, window, C2A and C1A pages in the same partition.
 Prefill and decode retain separate homogeneous turns. A hot partition with
 no free slot or insufficient token budget gets one retry before cold
@@ -116,8 +194,13 @@ chunk budget and alignment.
 | `--kv-admission-budget-tokens` | 0 | Aggregate controller budget in multiples of 128 tokens. Zero uses reported C1A capacity. Physical limits always apply. |
 | `--kv-offload-bytes` | 0 | Native shared DDR capacity in bytes. Enable prefix caching for this path. |
 | `--pace-max-stores` | 0 | Upper bound on concurrent STORE pages. Zero keeps native batching. |
+| `--lazy-min-offload-tokens` | 0 | Minimum complete aligned history to store in DDR. Short histories remain eligible for device reuse. Crossing the threshold includes the earlier pages. |
 | `--lazy-min-restore-gain-tokens` | 0 | Minimum additional logical prefix coverage before starting a DDR restore. |
 | `--pace-diagnostics` | off | Enable detailed observations for short experiments. Trace storage may grow with the run. |
+
+Queue saturation returns HTTP 429. Queue and execution deadlines return
+HTTP 504. After streaming headers have been sent, the stream carries the
+same numeric error code in an error event followed by `[DONE]`.
 
 Ordinary Chat and Completion requests have independent, automatically retired
 programs. A workflow sends the following extra fields to `/v1/chat/completions`.
@@ -182,7 +265,9 @@ series. In particular, monitor the following during a replay.
   them across partitions can reduce recomputation at the cost of more copies.
 - During homogeneous prefill, the decode speed signal charges elapsed time
   to active decoders delayed by that turn. The remaining-work estimate uses
-  the per-request prefill chunk limit. These signals use scheduler feedback
+  the per-request prefill chunk limit. If a resumed chunk contains window
+  replay and new prompt tokens, only the new suffix advances the confirmed
+  prefill position. These signals use scheduler feedback
   intervals, so measure client inter-token latency independently.
 - The imported restore-cost high threshold of 40 compares logical restored
   tokens to generated tokens over a time window. Validate it against transfer
@@ -205,8 +290,13 @@ the scheduler drains one and rechecks capacity before releasing any pages.
 Equal arrival timestamps are ordered at ingress. Root-room release and
 restarts preserve that order.
 
-To run the CPU-only tests with synthetic responses and copy completions, use
-`python -m pytest -q tests/unit/serving/sched/test_pace_a3.py`.
+The CPU suite uses synthetic worker responses and copy completions. It
+also replays reference policy decisions for PathWait, restore cost,
+utilization, dynamic gamma and adaptive exit.
+
+```bash
+python -m pytest -q tests/unit/serving/sched/test_pace_*.py tests/unit/serving/server/test_pace_*.py
+```
 
 ## DeepSeek V4.1 Flash on Ascend A5
 

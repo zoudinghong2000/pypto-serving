@@ -24,8 +24,9 @@ from .policy.restore_cost_gate import RestoreCostGate
 from .settings import PaceConfig, policy_identity
 
 
-def validate_limits(max_queued, queue_timeout_s, execution_timeout_s, admission_tokens, max_stores, min_gain):
-    if (min(max_queued, max_stores, admission_tokens, min_gain) < 0 or admission_tokens % 128
+def validate_limits(max_queued, queue_timeout_s, execution_timeout_s, admission_tokens, max_stores, min_gain,
+                    min_offload=0):
+    if (min(max_queued, max_stores, admission_tokens, min_gain, min_offload) < 0 or admission_tokens % 128
             or any(not math.isfinite(t) or t < 0 for t in (queue_timeout_s, execution_timeout_s))):
         raise ValueError("Invalid PACE capacity, alignment or timeout")
 
@@ -39,13 +40,15 @@ class PaceScheduler(Scheduler):
 
     def __init__(self, config, kv_cache_manager, *, pace_config=None, clock=time.monotonic,
                  max_queued=64, queue_timeout_s=0.0, execution_timeout_s=0.0,
-                 admission_tokens=0, max_stores=0, min_gain=0):
+                 admission_tokens=0, max_stores=0, min_gain=0, min_offload=0):
         # Avoid starting a long prefill in the leftover tail of another
         # request's partition budget. Native alignment still governs each chunk.
         super().__init__(replace(config, preserve_prefill_chunks=True), kv_cache_manager)
         if config.num_speculative_tokens or config.stop_after_prefill:
             raise ValueError("PACE requires non-speculative mixed serving")
-        validate_limits(max_queued, queue_timeout_s, execution_timeout_s, admission_tokens, max_stores, min_gain)
+        validate_limits(max_queued, queue_timeout_s, execution_timeout_s, admission_tokens, max_stores, min_gain,
+                        min_offload)
+        self.min_offload = min_offload
         self.min_gain = min_gain
         self.max_queued, self.max_stores = max_queued, max_stores
         self.queue_timeout_s, self.execution_timeout_s = queue_timeout_s, execution_timeout_s
@@ -82,6 +85,8 @@ class PaceScheduler(Scheduler):
             )
         if manager.tiering is not None:
             manager.tiering.tier.store_limit = self.max_stores
+            manager.tiering.min_offload_tokens = self.min_offload
+            manager.tiering.on_restore_match = self._remember_restore_match
         self.controller = RestoreCostGate(self.context, self._emit, self.pace_config.pathwait, clock=self.clock)
         self.context._aps_waiting_pool_gate = self.controller
 
@@ -424,6 +429,10 @@ class PaceScheduler(Scheduler):
                 self.context.requests[rid].restore_gain = 0
                 self._increment("withdrawn_loads")
 
+    def _remember_restore_match(self, rid, boundary):
+        view = self.context.requests[rid]
+        view.potential = max(view.potential, boundary)
+
     def _use_tiering(self, request):
         tier = self.kv_cache_manager.tiering
         if tier is None:
@@ -473,8 +482,6 @@ class PaceScheduler(Scheduler):
         if pending is not None and pending.remaining:
             return False, 0
         preferred = destinations = None
-        if pending is not None and not pending.failed:
-            view.potential = max(view.potential, pending.boundary)
         resident = None
         if pending is None and request.group_checkpoint_boundary:
             potential = cache.group_history_prefix_hit(request.group_block_hashes, request.group_checkpoint_boundary)

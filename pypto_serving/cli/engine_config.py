@@ -86,7 +86,8 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     if policy == "pace":
         from pypto_serving.serving.pace.adapter import validate_limits
         validate_limits(args.max_queued_requests, args.queue_timeout_s, args.execution_timeout_s,
-                        args.kv_admission_budget_tokens, args.pace_max_stores, args.lazy_min_restore_gain_tokens)
+                        args.kv_admission_budget_tokens, args.pace_max_stores, args.lazy_min_restore_gain_tokens,
+                        getattr(args, "lazy_min_offload_tokens", 0))
         if model.runtime.kv_offload_bytes < 0 or (model.runtime.kv_offload_bytes and not options.enable_prefix_caching):
             raise ValueError("PACE DDR offload requires positive capacity and prefix caching")
     requested_runtime = getattr(args, "chip_runtime", None)
@@ -120,6 +121,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         pace_admission_tokens=getattr(args, "kv_admission_budget_tokens", 0),
         pace_max_stores=getattr(args, "pace_max_stores", 0),
         pace_min_gain=getattr(args, "lazy_min_restore_gain_tokens", 0),
+        pace_min_offload=getattr(args, "lazy_min_offload_tokens", 0),
         pace_diagnostics=getattr(args, "pace_diagnostics", False),
         enable_chunk_prefill=options.enable_chunked_prefill,
         async_scheduling=args.async_scheduling if model.supports_async_scheduling else False,

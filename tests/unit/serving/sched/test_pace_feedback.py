@@ -121,6 +121,66 @@ def test_last_prefill_can_complete_a_marked_call_before_reconcile():
     assert s.calls["run:a"]["x"] == "done"
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("length", [4300, 8100])
+def test_resumed_prefill_counts_only_new_prompt_after_window_replay(asynchronous, length, monkeypatch):
+    s = make_engine(asynchronous=asynchronous).scheduler
+    s.configure_root_room([], 0)
+    req = request("x", length, job="a", count=3)
+    s.add_request(req)
+    complete(s, submit(s), .1)
+    gate = s.controller
+    speed = gate.speed
+    assert speed.confirmed["x"][1:] == (0, 4096)
+
+    # Force a marked partial prefill through the real pause and resume paths.
+    speed.targets["x"] = 0
+    gate.prefill_risk.remember_targets(gate, s.now)
+    with monkeypatch.context() as m:
+        m.setattr(gate, "before_schedule", lambda: None)
+        gate.cost.active = True
+        gate._set_selected(set(), "test")
+        assert submit(s).preempted_requests == [req]
+        gate.cost.active = False
+        gate._set_selected({"run:a"}, "test")
+        plan = submit(s)
+
+    row, = plan.scheduled_requests
+    assert row.num_computed_tokens == 4096 - 128
+    end = row.num_computed_tokens + row.num_new_tokens
+    assert speed.targets == {"x": 1}
+    assert speed.confirmed["x"][1:] == (0, 4096)
+    complete(s, plan, speed.config.window_s)
+    assert speed.confirmed["x"][1:] == (1, end)
+    assert speed.last["decode_tokens"] == 0
+    assert speed.last["prefill_tokens_per_s"] == (end - 4096) / speed.config.window_s
+    if length > end:
+        assert speed.partial["x"]["remaining"] == length - end
+        assert speed.active and speed.targets == {"x": 1}
+        complete(s, submit(s), .1)
+    assert req.output_token_ids == [91]
+    assert not speed.active and not speed.targets and not speed.partial
+    assert not gate.prefill_risk.rows
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_pure_replay_does_not_count_as_new_prompt_or_decode(generated):
+    s = make_engine(asynchronous=True, prefix=False).scheduler
+    req = request("r", 768 if generated else 6100, count=5)
+    s.add_request(req)
+    complete(s, submit(s), .1)
+    if generated:
+        complete(s, submit(s), .1)
+    speed = s.controller.speed
+    confirmed = speed.confirmed["r"]
+    s._preempt_request(req, set(), {}, SchedulerOutput())
+    replay = submit(s)
+    assert replay.num_prefill_tokens == (770 if generated else 4096)
+    complete(s, replay, speed.config.window_s)
+    assert speed.confirmed["r"] == confirmed
+    assert speed.last["prefill_tokens_per_s"] == speed.last["decode_tokens"] == 0
+
+
 def test_probe_survives_hot_partition_deferral():
     s = make_engine(slots=4).scheduler
     s.configure_root_room([], 0)
@@ -405,6 +465,33 @@ def test_deferred_ddr_reader_is_not_reported_as_kv_failure():
             step(s)
         tier.progress()
     assert not s.has_work()
+
+
+@pytest.mark.parametrize("dplb", [False, True])
+def test_lost_host_only_prefix_is_visible_on_skipped_restore(monkeypatch, dplb):
+    from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError
+    s = make_engine(dplb=dplb).scheduler
+    cache = s.kv_cache_manager
+    free = available(s)
+    cache.tiering = tier = TieredCache(cache, Backend(), 200_000)
+    s.add_request(request("warm", count=1))
+    step(s)
+    tier.progress()
+    tier.progress()
+    evict(cache)
+
+    def reject(*args, **kwargs):
+        raise KVCacheCapacityError("cannot reserve the LOAD target")
+
+    monkeypatch.setattr(cache, "reserve_group_restore_pages", reject)
+    s.add_request(request("cold", count=1))
+    assert step(s)[0][1] == 0
+    assert not tier.pending and not tier.loads
+    assert not s.counters["restore_requests"] and not s.counters["restored_prefix_gain_tokens"]
+    assert s.counters["cold_fallbacks"] == 1 and s.counters["lost_prefix_tokens"] == 512
+    tier.progress()
+    tier.progress()
+    drained(s, free)
 
 
 def test_lost_host_only_prefix_is_visible_after_destination_becomes_busy():

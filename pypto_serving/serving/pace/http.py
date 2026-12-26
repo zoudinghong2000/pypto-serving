@@ -14,6 +14,7 @@ import os
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from ..engine.async_engine import OutputParserError, SchedulingTimeout
 from .adapter import PaceQueueFull
 from .bridge import ProgramCall
 
@@ -38,11 +39,26 @@ def authorize(request: Request):
         raise HTTPException(401, "Invalid experiment credentials")
 
 
+def generation_error(exc):
+    """Share error categories between HTTP responses and open event streams."""
+    if isinstance(exc, PaceQueueFull):
+        code, kind = 429, "rate_limit_error"
+    elif isinstance(exc, SchedulingTimeout):
+        code, kind = 504, "timeout_error"
+    elif isinstance(exc, OutputParserError):
+        code, kind = 400, "invalid_model_output"
+    else:
+        code, kind = 400, "invalid_request_error"
+    return {"error": {"message": str(exc), "type": kind, "code": code}}
+
+
 def register(app, engine):
     @app.exception_handler(PaceQueueFull)
-    async def queue_full(request, exc):
+    @app.exception_handler(SchedulingTimeout)
+    async def rejected(request, exc):
         from fastapi.responses import JSONResponse
-        return JSONResponse({"error": {"message": str(exc), "code": 429}}, status_code=429)
+        body = generation_error(exc)
+        return JSONResponse(body, status_code=body["error"]["code"])
 
     router = APIRouter(prefix="/internal/benchmark", dependencies=[Depends(authorize)])
 

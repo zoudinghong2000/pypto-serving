@@ -62,7 +62,7 @@ class PrefillSpeedSignal:
         work = []
         for rid, count in output.scheduled_tokens.items():
             n = int(count)
-            if n <= 0 or rid in output.replay:
+            if n <= 0:
                 continue
             r = requests[rid]
             start = int(output.computed_before[rid])
@@ -71,6 +71,13 @@ class PrefillSpeedSignal:
             outputs = int(r.num_output_tokens)
             if start < 0:
                 raise ValueError('negative native dispatch position')
+            if rid in output.replay:
+                # A3 can rebuild its window and advance a partial prompt in
+                # one dispatch. Keep the physical end for confirmation, but
+                # credit only the suffix beyond the last committed position.
+                start = max(start, int(r.replay_target))
+                if start >= min(end, prompt):
+                    continue
             # After preemption, replaying old generated context is not a
             # normal incremental decode dispatch. First-prefill output is
             # excluded too. Current profiles have no speculative decoding.

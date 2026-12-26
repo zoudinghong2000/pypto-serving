@@ -489,7 +489,7 @@ def test_cli_constructs_a3_policy_and_rejects_drafts_or_pd(tmp_path, capsys, mon
     assert build_serving_engine_config(parser.parse_args(args)).scheduler_policy == "native"
     args += ["--scheduler-policy", "pace", "--max-queued-requests", "0", "--queue-timeout-s", "90",
              "--execution-timeout-s", "120", "--kv-admission-budget-tokens", "8192", "--pace-max-stores", "8"]
-    args += ["--pace-diagnostics", "--lazy-min-restore-gain-tokens", "256"]
+    args += ["--pace-diagnostics", "--lazy-min-restore-gain-tokens", "256", "--lazy-min-offload-tokens", "513"]
     assert main(args + ["--check-config", "--kv-offload-bytes", "1048576"]) == 0
     summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert summary["scheduler_policy"] == "pace" and summary["worker_started"] is False
@@ -498,9 +498,9 @@ def test_cli_constructs_a3_policy_and_rejects_drafts_or_pd(tmp_path, capsys, mon
     config = build_serving_engine_config(parser.parse_args(args))
     assert config.pace_diagnostics and config.pace_min_gain == 256
     s = AsyncLLMEngine(config, SimpleNamespace(eos_token_id=None, bos_token_id=None)).scheduler
-    assert isinstance(s, PaceScheduler) and s.admission_tokens == 8192
+    assert isinstance(s, PaceScheduler) and s.admission_tokens == 8192 and s.min_offload == 513
     assert (s.max_queued, s.queue_timeout_s, s.execution_timeout_s, s.max_stores) == (0, 90, 120, 8)
-    for extra in (["--pd-role", "decode"],
+    for extra in (["--pd-role", "decode"], ["--lazy-min-offload-tokens", "-1"],
                   ["--speculative-config", '{"method":"dspark","num_speculative_tokens":5}']):
         with pytest.raises(ValueError, match="PACE"):
             build_serving_engine_config(parser.parse_args(args + extra))
@@ -634,6 +634,33 @@ def test_drain_before_isolation_and_protect_unrecoverable_state(monkeypatch):
     assert req.output_token_ids == [91, 91]
     assert req.num_replay_tokens == 2
     assert s.counters["protected"] >= 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_ddr_length_filter_preserves_short_device_hits_and_backfills_a_long_chain(asynchronous):
+    from pypto_serving.serving.memory.tiering.cache import TieredCache
+    from tests.unit.serving.memory.test_cache_offload import Backend, evict
+    s = make_engine(asynchronous=asynchronous).scheduler
+    s.min_offload = 513
+    c = s.kv_cache_manager
+    c.tiering = tier = TieredCache(c, Backend(), 200_000)
+    free = available(s)
+    s.add_request(request("short", 512, count=1))
+    step(s)
+    assert not tier.tier.pages and not tier.tier.queued
+    s.add_request(request("long", 1024, count=1))
+    assert step(s)[0][1] == 512
+    tier.progress()
+    tier.progress()
+    assert len(tier.tier.pages) == 8 + 4
+    evict(c)
+    s.add_request(request("again", 1152, count=1))
+    assert submit(s).is_empty and tier.pending
+    tier.progress()
+    assert step(s)[0][1] == 1024
+    tier.progress()
+    tier.progress()
+    drained(s, free)
 
 
 def test_ddr_store_limit_reaps_pages_before_launching_more():

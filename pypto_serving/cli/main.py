@@ -251,7 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-num-seqs", type=int, default=None,
         help=(
-            "Max concurrent requests per DP partition "
+            "Max concurrent requests (total across partitions for V4.1 A3 mixed serving) "
             "(default: 16; V4.1: 16; V4: 4; PD decode: 72)."
         ),
     )
@@ -296,6 +296,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pace-diagnostics", action="store_true",
         help="Capture detailed PACE controller diagnostics for short experiments.",
+    )
+    parser.add_argument(
+        "--lazy-min-offload-tokens", type=int, default=0,
+        help="PACE minimum complete, aligned prefix length for DDR storage (default: 0).",
     )
     parser.add_argument(
         "--lazy-min-restore-gain-tokens", type=int, default=0,

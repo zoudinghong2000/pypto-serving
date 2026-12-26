@@ -70,11 +70,39 @@ class TieredCache:
         self.archive = None
         self.pending, self.loads = {}, {}
         self.quarantined = []
+        self.min_offload_tokens = 0
+        self.on_restore_match: Callable[[str, int], None] | None = None
 
     def capture(self, name, partition, block):
         # Rolling pages are reusable only with a confirmed joint checkpoint.
-        if self.cache._group_pools[name].spec.sliding_window is None:
+        if not self.min_offload_tokens and self.cache._group_pools[name].spec.sliding_window is None:
             self._capture(name, partition, block)
+
+    def capture_history(self, hashes, partition, previous, current):
+        """Apply the opt-in length threshold to a complete A3 history, never to individual pages."""
+        pools = {name: pool for name, pool in self.cache._group_pools.items()
+                 if pool.spec.prefix_cacheable and pool.spec.sliding_window is None}
+        alignment = self.cache.group_prefix_cache_alignment
+
+        def coverage(counts):
+            end = min((counts.get(name, 0) * pool.spec.spec.token_capacity
+                       for name, pool in pools.items()), default=0)
+            return end // alignment * alignment
+
+        end = coverage(current)
+        if end < self.min_offload_tokens:
+            return
+        # A hit may have come from a shorter HBM-only prompt. Include all of
+        # those pages on first crossing, then only the newly completed suffix.
+        start = coverage(previous)
+        if start < self.min_offload_tokens:
+            start = 0
+        for name, pool in pools.items():
+            size = pool.spec.spec.token_capacity
+            for value in hashes[name][start // size:end // size]:
+                block = pool.hash_to_block.get((partition, value))
+                if block is not None:
+                    self._capture(name, partition, block)
 
     def _capture(self, name, partition, block):
         key = name, block.block_hash
@@ -146,6 +174,8 @@ class TieredCache:
             raise
 
     def publish_checkpoint(self, hashes, tokens, partition, boundary):
+        if boundary < self.min_offload_tokens:
+            return
         identity = boundary, tuple(sorted(
             (name, values[boundary // self.cache._group_pools[name].spec.spec.token_capacity - 1])
             for name, values in hashes.items() if values))
@@ -363,6 +393,10 @@ class TieredCache:
                                   prefill_target=prefill_target,
                                   probe_slot_blocked_prefixes=probe_slot_blocked_prefixes,
                                   candidate_filter=candidate_filter, placement_score=placement_score)
+        # Preserve the selected coverage even if reservation fails before a
+        # pending LOAD exists. Reuse the selection pass instead of rematching.
+        if self.on_restore_match is not None and match[1]:
+            self.on_restore_match(request, match[1])
         return self.start_restore(
             request, hashes, tokens, match, started_ns=started_ns,
             headroom=int(partitions is None and prefill_target is None and allocation_tokens is None),

@@ -917,12 +917,26 @@ class ServingServer:
         include_usage: bool = True,
         pace_call=None,
     ):
+        outputs = self.engine.add_request(
+            request_id, prompt, config, **({"pace_call": pace_call} if pace_call else {}),
+        )
+        chunks = self._stream_completion_chunks(request_id, outputs, model, include_usage)
+        try:
+            async with contextlib.aclosing(outputs), contextlib.aclosing(chunks):
+                async for chunk in chunks:
+                    yield chunk
+        except ValueError as exc:
+            if pace_call is None:
+                raise
+            from pypto_serving.serving.pace.http import generation_error
+            yield f"data: {json.dumps(generation_error(exc))}\n\n"
+            yield "data: [DONE]\n\n"
+
+    async def _stream_completion_chunks(self, request_id, outputs, model, include_usage):
         with profile_span("http.stream_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
             chunk_times = [] if os.environ.get("PYPTO_SERVING_DECODE_METRICS_DIR") else None
-            async for output in self.engine.add_request(
-                request_id, prompt, config, **({"pace_call": pace_call} if pace_call else {}),
-            ):
+            async for output in outputs:
                 delta = output.text[len(prev_text):] if output.text else ""
                 prev_text = output.text or prev_text
                 finish_reason = self._map_finish_reason(output.finish_reason) if output.finished else None
@@ -977,8 +991,8 @@ class ServingServer:
         include_usage: bool = True,
         pace_call=None,
     ):
-        # Once SSE headers have been sent, request-local parser failures must be
-        # reported in the stream. Cancellation still propagates to engine cleanup.
+        # Once SSE headers have been sent, report late admission failures,
+        # timeouts and parser errors in the stream. Cancellation still propagates.
         chunks = self._stream_chat_chunks(
             request_id, prompt, config, model, output_parser_spec=output_parser_spec,
             constraint_spec=constraint_spec,
@@ -991,7 +1005,11 @@ class ServingServer:
                 async for chunk in chunks:
                     yield chunk
         except ValueError as exc:
-            error = {"error": {"message": str(exc), "type": "invalid_model_output", "code": 400}}
+            if pace_call is not None:
+                from pypto_serving.serving.pace.http import generation_error
+                error = generation_error(exc)
+            else:
+                error = {"error": {"message": str(exc), "type": "invalid_model_output", "code": 400}}
             yield f"data: {json.dumps(error)}\n\n"
             yield "data: [DONE]\n\n"
 

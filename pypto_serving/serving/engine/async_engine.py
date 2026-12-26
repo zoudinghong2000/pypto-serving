@@ -169,6 +169,7 @@ class EngineConfig:
     pace_admission_tokens: int = 0
     pace_max_stores: int = 0
     pace_min_gain: int = 0
+    pace_min_offload: int = 0
     pace_diagnostics: bool = False
 
     def resolve_dplb(self) -> bool:
@@ -259,6 +260,14 @@ class EngineConfig:
         if self.device_ids:
             return tuple(int(device) for device in self.device_ids)
         return (int(self.device_id),)
+
+
+class SchedulingTimeout(ValueError):
+    """The scheduler expired a queued or executing request."""
+
+
+class OutputParserError(ValueError):
+    """The request's model output failed parsing."""
 
 
 @dataclass
@@ -357,6 +366,7 @@ class ReplicaEngineCore:
                                        selection_trace=self.config.pace_diagnostics,
                                        running_kv_observe=self.config.pace_diagnostics),
                 min_gain=self.config.pace_min_gain,
+                min_offload=self.config.pace_min_offload,
                 queue_timeout_s=self.config.pace_queue_timeout_s,
                 execution_timeout_s=self.config.pace_execution_timeout_s,
                 admission_tokens=self.config.pace_admission_tokens,
@@ -1031,6 +1041,16 @@ class ReplicaEngineCore:
         if request_id not in self._pending_free_ids:
             self._pending_free_ids.append(request_id)
 
+    def _bind_worker_release(self, request_id: str, step_id: int) -> None:
+        context = self._request_contexts.get(request_id)
+        if context is None:
+            return
+        # A PACE pause can retain sampler state. Its acknowledgement must
+        # never satisfy an abort or stop that arrives before re-registration.
+        if getattr(getattr(context, "request", None), "pace_call", None) and request_id in self.scheduler.requests:
+            return
+        context.worker_release_step = step_id
+
     def _acknowledge_worker_frees(self, request_ids: Sequence[str], step_id: int) -> None:
         """Publish worker FIFO release acknowledgements to request producers."""
         pending = getattr(self, "_worker_free_ids_by_step", {})
@@ -1115,10 +1135,13 @@ class ReplicaEngineCore:
         for request_id, reason in scheduler_output.rejected_requests.items():
             logger.warning("request %s rejected during scheduling: %s", request_id, reason)
             ctx = self._request_contexts.get(request_id)
-            if ctx is not None:
-                if getattr(getattr(ctx, "request", None), "pace_call", None):
-                    self._schedule_detok_release(request_id)
-                ctx.queue.put_nowait(ValueError(reason))
+            if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
+                # An execution timeout can race the previous step's deferred
+                # text. Seal the context before that step can register it again.
+                ctx.terminal_output_queued = True
+                self._schedule_detok_release(request_id)
+                error = SchedulingTimeout if reason in ("queue_timeout", "execution_timeout") else ValueError
+                ctx.queue.put_nowait(error(reason))
             if request_id in self._worker_known_req_ids or (
                 getattr(getattr(ctx, "request", None), "pace_call", None) and ctx.request.output_token_ids
             ):
@@ -1251,6 +1274,7 @@ class ReplicaEngineCore:
             ctx = self._request_contexts.get(request_id)
             if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
                 ctx.terminal_output_queued = True
+                self._schedule_detok_release(request_id)
                 ctx.queue.put_nowait(TokenOutput(finished=True, finish_reason="error"))
             self._schedule_worker_free(request_id)
             self.scheduler.abort_request(request_id)
@@ -1361,9 +1385,7 @@ class ReplicaEngineCore:
             self._worker_known_req_ids.discard(req_id)
             if sent_pages is not None:
                 sent_pages.pop(req_id, None)
-            context = self._request_contexts.get(req_id)
-            if context is not None:
-                context.worker_release_step = step_id
+            self._bind_worker_release(req_id, step_id)
 
         for sr in scheduler_output.scheduled_requests:
             req = sr.request
@@ -1500,9 +1522,7 @@ class ReplicaEngineCore:
 
         self._step_counter += 1
         for req_id in finished_ids:
-            context = self._request_contexts.get(req_id)
-            if context is not None:
-                context.worker_release_step = self._step_counter
+            self._bind_worker_release(req_id, self._step_counter)
         cleanup_cmd = StepCommand(
             new_requests=[],
             prefill_requests=[],
@@ -1589,6 +1609,7 @@ class ReplicaEngineCore:
                 ctx = self._request_contexts.get(request_id)
                 if ctx is not None and not getattr(ctx, "terminal_output_queued", False):
                     ctx.terminal_output_queued = True
+                    self._schedule_detok_release(request_id)
                     ctx.queue.put_nowait(
                         TokenOutput(finished=True, finish_reason="error")
                     )
@@ -1916,7 +1937,7 @@ class ReplicaEngineCore:
                 if registered is not None:
                     registered.discard(item.request_id)
                 self._request_contexts.pop(item.request_id, None)
-                ctx.queue.put_nowait(ValueError(item.parser_error))
+                ctx.queue.put_nowait(OutputParserError(item.parser_error))
                 self.scheduler.abort_request(item.request_id)
                 if release_worker and item.request_id not in pre_freed_ids:
                     self._schedule_worker_free(item.request_id)

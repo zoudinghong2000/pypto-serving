@@ -1352,7 +1352,7 @@ class KvCacheManager:
         # prompt's replay checkpoint with a later, non-reusable boundary.
         if cached_counts != already_cached:
             self._protect_group_checkpoint(request_id, block_hashes, num_computed_tokens, partition,
-                                           valid_from, checkpoint_boundary)
+                                           valid_from, checkpoint_boundary, already_cached, cached_counts)
         return cached_counts
 
     def retain_group_prefill_history(
@@ -1728,10 +1728,14 @@ class KvCacheManager:
             return already_cached
         if cached_counts != already_cached:
             self._protect_group_checkpoint(request_id, block_hashes, num_computed_tokens, partition,
-                                           valid_from, checkpoint_boundary)
+                                           valid_from, checkpoint_boundary, already_cached, cached_counts)
         return cached_counts
 
-    def _protect_group_checkpoint(self, request_id, hashes, tokens, partition, valid_from, boundary):
+    def _protect_group_checkpoint(self, request_id, hashes, tokens, partition, valid_from, boundary,
+                                  previous=None, current=None):
+        # A completed LOAD also registers a checkpoint, without publishing new history.
+        if current is not None and self.tiering is not None and self.tiering.min_offload_tokens:
+            self.tiering.capture_history(hashes, partition, previous, current)
         if boundary is None:
             # Publishers without a local replay target (e.g. an external fill)
             # retain the allocator's latest checkpoint for future requests.
