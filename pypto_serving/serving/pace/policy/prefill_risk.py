@@ -11,6 +11,13 @@
 from collections import Counter
 
 
+# Keep the upstream spellings for callers that expose the original policy ABI.
+_COMPLETED = frozenset({
+    'FINISHED_EOS', 'FINISHED_LENGTH', 'FINISHED_STOP',
+    'FINISHED_STOPPED', 'FINISHED_LENGTH_CAPPED',
+})
+
+
 class PrefillRisk:
     def __init__(self, *, diagnostics=False):
         self.diagnostics_enabled = diagnostics
@@ -80,7 +87,7 @@ class PrefillRisk:
                 continue
             status = getattr(request.status, 'name', '')
             if status.startswith('FINISHED'):
-                if status in {'FINISHED_STOPPED', 'FINISHED_LENGTH_CAPPED'}:
+                if status in _COMPLETED:
                     self.record('completed_call', key, request, now)
                     self.rows.pop(key)
                 else:
@@ -117,7 +124,7 @@ class PrefillRisk:
             request = row['request']
             if request is not None and str(request.request_id) == str(request_id):
                 status = getattr(request.status, 'name', '')
-                if status in {'FINISHED_STOPPED', 'FINISHED_LENGTH_CAPPED'}:
+                if status in _COMPLETED:
                     self.record('completed_call', key, request, now)
                     self.rows.pop(key)
                 else:

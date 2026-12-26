@@ -35,8 +35,9 @@ class PrefillSpeedConfig:
 
 
 class PrefillSpeedSignal:
-    def __init__(self, config):
+    def __init__(self, config, *, scheduler=None):
         self.config = config
+        self.scheduler = scheduler
         self.reset()
 
     def reset(self):
@@ -81,11 +82,18 @@ class PrefillSpeedSignal:
                 self.terminal(rid, self.previous_time or 0.)
                 self.confirmed.pop(str(rid), None)
             work.append((str(rid), r, epoch, start, end, prompt, decode))
-        if work:
+        # A homogeneous prefill turn delays ready decoders even though it
+        # dispatches no decode rows. Snapshot only the running set, never the
+        # wait queue. Do not infer past interference from new arrivals.
+        blocked = ()
+        snapshot = getattr(self.scheduler, 'blocked_decoders', None)
+        if snapshot and output.scheduled_tokens and not any(row[-1] for row in work):
+            blocked = snapshot(output.scheduled_tokens)
+        if work or blocked:
             key = id(output)
             if key in self.pending:
                 raise RuntimeError('duplicate speed dispatch identity')
-            self.pending[key] = (output, work)
+            self.pending[key] = (output, work, blocked)
             self.dispatches += 1
 
     def terminal(self, rid, now):
@@ -135,9 +143,9 @@ class PrefillSpeedSignal:
         if entry is None:
             if output.scheduled_tokens.keys() - output.replay:
                 raise RuntimeError('unmatched speed completion')
-            work = []
+            work, blocked = [], ()
         else:
-            dispatched, work = entry
+            dispatched, work, blocked = entry
             if dispatched is not output:
                 raise RuntimeError('reused speed dispatch identity')
             self.completed_steps += 1
@@ -181,9 +189,13 @@ class PrefillSpeedSignal:
         dt = now - begin
         if self.config.context_aware_eta:
             self.context_model.observe(confirmed_work, dt, valid=valid, restored=restored)
-        # Pure-prefill batches provide prefill progress but no speed evidence.
-        values = [float(decode_tokens), decode_batch*dt,
-                  len(confirmed_work)*dt if decode_batch else 0., float(prefill)]
+        # Drop cancellations, stale attempts and first-token placeholders.
+        delayed = sum(1 for r, epoch in blocked if r.num_preemptions == epoch
+                      and not r.is_finished() and r.num_output_tokens > 0
+                      and getattr(r.status, 'name', '') == 'RUNNING')
+        exposed = decode_batch + delayed
+        values = [float(decode_tokens), exposed*dt,
+                  (len(confirmed_work)+delayed)*dt if exposed else 0., float(prefill)]
         if valid:
             self.points.append((begin, now, values))
             for i, v in enumerate(values):
@@ -203,8 +215,10 @@ class PrefillSpeedSignal:
         eta = remaining/rate if rate is not None and rate > 0 else None
         context_prediction = None
         if self.config.context_aware_eta and self.context_model.available and recent:
-            # Native output token budget, less the actually dispatched decode batch.
-            chunk = max(1, sum(end-start for _, _, _, start, end, _, _ in work)-decode_batch)
+            if getattr(self.scheduler, 'decoupled_decode_budget', False):
+                chunk = max(1, int(self.scheduler.prefill_token_budget))
+            else:
+                chunk = max(1, sum(end-start for _, _, _, start, end, _, _ in work)-decode_batch)
             predictions = [self.context_model.predict(p['position'], p['remaining'],
                 chunk, self.config.entry_speed) for p in recent.values()]
             context_prediction = dict(total_s=sum(p['total_s'] for p in predictions),

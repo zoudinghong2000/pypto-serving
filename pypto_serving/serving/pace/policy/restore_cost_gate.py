@@ -32,7 +32,7 @@ class RestoreCostGate(KVDemandGate):
         settings = scheduler.pace_config
         self.restore_config = restore_config or settings.restore_cost
         self.cost = RestoreCostWindow(self.restore_config)
-        self.speed = PrefillSpeedSignal(settings.prefill_speed)
+        self.speed = PrefillSpeedSignal(settings.prefill_speed, scheduler=scheduler)
         self.exit_guard = AdaptiveExitGuard(settings.exit_guard)
         self.kv_util = KVUtilizationSignal(settings.kv_util, self.exit_guard.config)
         self.return_predictor = PrefillReturnPredictor(settings.return_predictor, diagnostics=settings.diagnostics)

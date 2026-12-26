@@ -72,6 +72,7 @@ class RequestView:
         self.restore_base = 0
         self.replay_target = 0
         self.started_at = None
+        self.pressure_order = None
         self.private_key = None
         self.confirmed = 0
 
@@ -160,14 +161,20 @@ class GroupedCacheView:
 
     def lookup_prefix_version(self, raw, tokens):
         counts = Counter(self.manager._group_request_partitions.values())
-        return tuple((counts[p], self.manager.group_admission_state(p)) for p in self.partitions)
+        pages = tuple((counts[p], self.manager.group_admission_state(p)) for p in self.partitions)
+        # A decode can change the equal-hit winner without allocating a page.
+        # The rotating tie break also changes when the loads themselves tie.
+        rank = None
+        if self.manager.enable_dplb or self.manager.tiering is not None:
+            rank = (tuple(self.manager.iter_group_load()), self.manager._next_group_partition)
+        return pages, rank, raw.prefix_input_tokens, raw.group_checkpoint_boundary, tokens // self.block_size
 
     def resident(self, raw):
         if not self.enable_caching or not raw.group_checkpoint_boundary:
             return {}, 0, None
         return self.manager.select_group_prefix_blocks(
             raw.group_block_hashes, max_cache_hit_tokens=raw.group_checkpoint_boundary,
-            load_tokens=raw.num_prompt_tokens,
+            load_tokens=raw.prefix_input_tokens,
         )
 
     def lookup_prefix_block_ids(self, raw, tokens):
@@ -176,16 +183,14 @@ class GroupedCacheView:
 
     def best_hit(self, raw):
         tier = self.manager.tiering
-        version = (self.lookup_prefix_version(raw, 0), raw.group_checkpoint_boundary,
-                   tier.tier.revision if tier is not None else None,
-                   tuple(self.manager.iter_group_load()) if self.manager.enable_dplb or tier is not None else None)
+        version = (self.lookup_prefix_version(raw, 0), tier.tier.revision if tier is not None else None)
         cached = self._hints.get(raw.request_id)
         if cached and cached[0] == version:
             return cached[1]
         hit = self.resident(raw)[1]
         if tier is not None and raw.group_checkpoint_boundary and hit < raw.group_checkpoint_boundary:
             host = tier.match_prefix(raw.group_block_hashes, raw.group_checkpoint_boundary,
-                                     load_tokens=raw.num_prompt_tokens)
+                                     load_tokens=raw.prefix_input_tokens)
             if host[1] - hit >= self.min_gain:
                 hit = max(hit, host[1])
         self._hints[raw.request_id] = version, hit
@@ -207,9 +212,9 @@ class PolicyContext:
         self.max_num_running_reqs = owner.config.max_num_running_reqs
         self.scheduler_config = owner.config
         self._aps_waiting_admission_stop_reason = None
-        self._aps_root_waiting_room = SimpleNamespace(pending={}, records={}, batches=[], programs=set(),
-                                                      interval_s=self.pace_config.root_waiting_room_s,
-                                                      anchor=None, explicit_cohort=False)
+        self._aps_root_waiting_room = SimpleNamespace(
+            pending={}, records={}, batches=[], programs=set(), batch_offset=0,
+            interval_s=self.pace_config.root_waiting_room_s, anchor=None, whitelist=None)
 
     @property
     def max_num_scheduled_tokens(self):
@@ -231,6 +236,17 @@ class PolicyContext:
 
     def pause(self, request, timestamp):
         return self.owner.pause(request.raw)
+
+    def blocked_decoders(self, dispatched):
+        if not self.decoupled_decode_budget:
+            return ()
+        return tuple(
+            (view, view.num_preemptions) for view in self.running
+            if view.request_id not in dispatched and view.request_id not in self.owner.draining
+            and not view.raw.is_prefill and view.raw.num_new_tokens_needed > 0
+            and not view.raw.scheduling_held and not view.raw.prefill_complete
+            and not view.raw.terminal_prefill_in_flight and not self.owner._is_tail_held(view.raw)
+        )
 
     def _pathwait_remaining_uncached_prefill(self, request):
         position = request.num_computed_tokens

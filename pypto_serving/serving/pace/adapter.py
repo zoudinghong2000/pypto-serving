@@ -60,6 +60,7 @@ class PaceScheduler(Scheduler):
         self.controller = self.context = self.identity = self.policy_state = None
         self.calls, self.dispatches, self.batch_by_row, self.projected_frontiers = {}, {}, {}, {}
         self.terminal_programs, self.aborted_runs, self.draining = set(), set(), set()
+        self._pressure_drains = set()
         self.outstanding, self.counters = Counter(), Counter()
         self._step_output = None
 
@@ -125,12 +126,11 @@ class PaceScheduler(Scheduler):
         now = self.clock()
         room = self.context._aps_root_waiting_room
         if (not call.ephemeral and not call.parents and room.interval_s > 0
-                and (not room.explicit_cohort or call.program in room.programs)):
+                and (room.whitelist is None or call.program in room.whitelist)):
             if room.anchor is None:
                 room.anchor = now
             deadline = room.anchor + (math.floor((now - room.anchor) / room.interval_s) + 1) * room.interval_s
             room.pending[view.request_id] = (view, deadline)
-            room.programs.add(view.job_id)
             room.records[view.request_id] = dict(program_id=view.job_id, ingress_s=now, release_s=None,
                                                  batch=None, deadline_s=deadline)
             self._increment("event:root_pool")
@@ -144,20 +144,34 @@ class PaceScheduler(Scheduler):
         self.context.waiting.add_request(view)
         self.controller.on_arrival(view)
 
+    def _root_batch_index(self):
+        restore = self.controller._batch_kv_restore
+        return restore.batches if restore is not None else self.controller._batch_kv_priority
+
     def _release_roots(self, now):
         room = self.context._aps_root_waiting_room
         due = [(rid, view, deadline) for rid, (view, deadline) in room.pending.items() if deadline <= now]
         if not due:
             return
-        batch = len(room.batches) + 1
+        batch = room.batch_offset + 1
         room.batches.append(dict(batch=batch, deadline_s=min(item[2] for item in due),
                                  release_s=now, requests=[rid for rid, _, _ in due]))
         for rid, view, _ in due:
             del room.pending[rid]
+            room.programs.add(view.job_id)
             record = room.records[rid]
             record.update(batch=batch, release_s=now)
             self._increment("event:root_release")
             self._release(view, now)
+        # Materialize the per-program index once, then discard consumed request
+        # IDs. Keep batch numbers monotonic even when all earlier roots retire.
+        index = self._root_batch_index()
+        if index is not None:
+            index.refresh()
+        for rid, _, _ in due:
+            del room.records[rid]
+        room.batches.clear()
+        room.batch_offset = batch
 
     def configure_root_room(self, programs, interval_s):
         self._initialize()
@@ -170,8 +184,8 @@ class PaceScheduler(Scheduler):
         if self.context.requests or self.controller.program_order:
             raise ValueError("Root room configuration requires terminal Programs and drained requests")
         self.context._aps_root_waiting_room = SimpleNamespace(
-            pending={}, records={}, batches=[], programs=set(programs) if interval_s else set(),
-            interval_s=float(interval_s), anchor=None, explicit_cohort=True)
+            pending={}, records={}, batches=[], programs=set(), batch_offset=0,
+            interval_s=float(interval_s), anchor=None, whitelist=frozenset(programs))
 
     def program_terminal(self, run, program):
         self._initialize()
@@ -192,6 +206,9 @@ class PaceScheduler(Scheduler):
         self.path_state.program_arrival.pop(pid, None)
         room = self.context._aps_root_waiting_room
         room.programs.discard(pid)
+        index = self._root_batch_index()
+        if index is not None:
+            index.retire(pid)
         if self.controller.service_order is not None:
             self.controller.service_order.program_tickets.pop(pid, None)
         self.calls.pop(pid, None)
@@ -270,6 +287,30 @@ class PaceScheduler(Scheduler):
         # Include the entire known input and replay. Do not reserve future samples.
         return max(request.num_prefill_tokens, request.num_computed_tokens + num_new)
 
+    def _can_admit_waiting_partition(self, partition):
+        if partition is None:
+            return True
+        limit = self.context.cache.pool.spec.max_requests_per_partition
+        owners = self.kv_cache_manager._group_request_partitions
+        return limit is None or sum(p == partition for p in owners.values()) < limit
+
+    def _on_waiting_limit(self, requests, reason):
+        # An unrelated blocked sibling cannot reject a specific restore probe.
+        gate = self.controller
+        tier = self.kv_cache_manager.tiering
+        for request in requests:
+            rid = request.request_id
+            if rid not in self._visible or (tier is not None and rid in tier.pending):
+                continue
+            if gate.pending_probe_program is not None:
+                if self.context.requests[rid].job_id != gate.pending_probe_program:
+                    continue
+                if gate._probe_request_ids and rid not in gate._probe_request_ids:
+                    continue
+            self.context._aps_waiting_admission_stop_reason = reason
+            self._increment("admission_blocked_" + reason)
+            return
+
     def _try_allocate_request_blocks(self, request, num_new_tokens, *, scheduled=None, partitions=None):
         if request.status is not RequestStatus.RUNNING and not self.kv_cache_manager.can_ensure_group_blocks(
                 request.request_id, self._admission_tokens(request, num_new_tokens), partition=request.cache_partition):
@@ -302,6 +343,37 @@ class PaceScheduler(Scheduler):
         if request.request_id in self.draining:
             return 0
         return super()._limit_scheduled_tokens(request, *args, **kwargs)
+
+    def _pressure_rank(self, request):
+        view = self.context.requests[request.request_id]
+        # Smaller ranks are protected. Keep the original admission rank over
+        # restarts so a resume boost cannot repeatedly invert the same pair.
+        return (view.job_id not in self.controller.selected, view.pressure_order)
+
+    def _preempt_lowest_priority(self, exclude, scheduled_req_ids, num_scheduled_tokens, output):
+        protected = self._pressure_rank(exclude)
+        eligible = []
+        for r in self.running:
+            if (r is exclude or r.status is not RequestStatus.RUNNING
+                    or r.cache_partition != exclude.cache_partition
+                    or r.scheduling_held or r.prefill_complete or self._is_tail_held(r)
+                    or super()._recompute_rejection(r) is not None):
+                continue
+            rank = self._pressure_rank(r)
+            if rank > protected:
+                eligible.append((not self.outstanding[r.request_id], rank, r))
+        if not eligible:
+            return None
+        ready, _, victim = max(eligible, key=lambda item: item[:2])
+        if not ready:
+            # A sent step still owns the device pages and may produce a token.
+            # Let it commit, then re-evaluate pressure before any release.
+            self.draining.add(victim.request_id)
+            self._pressure_drains.add(victim.request_id)
+            self._increment("pressure_drains")
+            return None
+        self._increment("pressure_preemptions")
+        return self._preempt_request(victim, scheduled_req_ids, num_scheduled_tokens, output)
 
     def _preempt_request(self, victim, scheduled_req_ids, num_scheduled_tokens, output):
         view = self.context.requests[victim.request_id]
@@ -362,6 +434,33 @@ class PaceScheduler(Scheduler):
         best = self.context.cache.best_hit(request)
         return best - self.context.requests[request.request_id].restore_base >= self.min_gain
 
+    def _restore_destinations(self, tier):
+        # Reserve headroom for readers of an in-flight copy in its *own*
+        # partition. These are not running slots and must not block cold work.
+        if len(tier.pending) + len(self.running) >= self.config.max_num_running_reqs:
+            return ()
+        limit = self.context.cache.pool.spec.max_requests_per_partition
+        if limit is None or not tier.pending:
+            return None
+        loads = Counter(p for _, p, _ in self.kv_cache_manager.iter_group_load())
+        return tuple(p for p in self.context.cache.partitions if loads[p] < limit)
+
+    def _hot_destination(self, request, hit, owner, token_budget, partition_token_budgets):
+        if partition_token_budgets is None:
+            return owner
+        start = self._prefill_start(request, hit)
+        usable = tuple(
+            p for p, remaining in partition_token_budgets.items()
+            if self._limit_scheduled_tokens(request, min(token_budget, remaining), computed=start, partition=p)
+        )
+        if owner in usable:
+            return owner
+        # Try another equally hot partition before spending our one deferral.
+        _, other_hit, other = self.kv_cache_manager.select_group_prefix_blocks(
+            request.group_block_hashes, max_cache_hit_tokens=hit, partitions=usable,
+            load_tokens=request.prefix_input_tokens)
+        return other if other_hit == hit else None
+
     def _prepare_waiting_group(self, request, token_budget, partition_token_budgets):
         rid = request.request_id
         if not self.path_state.can_enter_running(rid):
@@ -372,27 +471,39 @@ class PaceScheduler(Scheduler):
             return True, 0
         tier = cache.tiering
         pending = tier.pending.get(rid) if tier is not None else None
-        if (tier is not None and pending is None
-                and len(tier.pending) + len(self.running) >= self.config.max_num_running_reqs):
-            return False, 0
         if pending is not None and pending.remaining:
             return False, 0
+        preferred = destinations = None
+        if pending is not None and not pending.failed:
+            view.potential = max(view.potential, pending.boundary)
+        resident = None
         if pending is None and request.group_checkpoint_boundary:
             potential = cache.group_history_prefix_hit(request.group_block_hashes, request.group_checkpoint_boundary)
             view.potential = max(view.potential, potential)
             if potential and not view.deferred_prefix and self.running:
-                # Give an occupied hot partition one turn. Then permit native cold fallback.
-                if self.context.cache.best_hit(request) < potential:
+                resident = self.context.cache.resident(request)
+                if resident[1] >= potential:
+                    preferred = self._hot_destination(
+                        request, potential, resident[2], token_budget, partition_token_budgets)
+                if (preferred is None and (resident[1] >= potential
+                                           or self.context.cache.best_hit(request) < potential)):
                     view.deferred_prefix = True
                     self._increment("prefix_deferrals")
                     return False, 0
         if tier is not None and pending is None:
-            view.restore_base = self.context.cache.resident(request)[1]
+            view.restore_base = (resident or self.context.cache.resident(request))[1]
             view.restore_gain = 0
-        ready, best = super()._prepare_waiting_group(request, token_budget, partition_token_budgets)
+            destinations = self._restore_destinations(tier)
+            if destinations == () and self.context.cache.best_hit(request) > view.restore_base:
+                self._increment("restore_deferrals")
+                return False, 0
+        ready, best = super()._prepare_waiting_group(
+            request, token_budget, partition_token_budgets,
+            restore_partitions=destinations, preferred_partition=preferred)
         if tier is not None:
             if pending is None and rid in tier.pending:
                 load = tier.pending[rid]
+                self._increment("restore_requested_prefix_tokens", load.boundary)
                 view.restore_gain = max(0, load.boundary - view.restore_base)
                 self._increment("restore_requests")
             elif pending is not None and pending.failed:
@@ -407,14 +518,18 @@ class PaceScheduler(Scheduler):
             return
         self.context.waiting.remove_request(self.context.requests[rid])
         self.context.cache.invalidate(rid)
+        view = self.context.requests[rid]
         if not state.ever_started:
-            self.context.requests[rid].started_at = self.clock()
+            view.started_at = self.clock()
+            tier, bucket, *_ = self.path_state.waiting_key(
+                rid, view.started_at, remaining_uncached_prefill=0)
+            view.pressure_order = (tier, bucket, self.controller.program_order[view.job_id], state.enqueue_order)
         self._increment("event:resumed" if state.ever_started else "event:first_execution")
         self.path_state.enter_running(rid, self.clock())
-        view = self.context.requests[rid]
         hit = scheduled.request.prefix_cache_hit_tokens
         self._increment("placement_dp_" + str(scheduled.cache_partition))
         self._increment("prefix_hit_tokens", hit)
+        self._increment("prefix_skipped_tokens", min(hit, scheduled.num_computed_tokens))
         if view.potential > hit:
             self._increment("lost_prefix_tokens", view.potential - hit)
             self._increment("partial_fallbacks" if hit else "cold_fallbacks")
@@ -436,7 +551,10 @@ class PaceScheduler(Scheduler):
         self._expire(output, now)
         self._release_roots(now)
         self.context._aps_waiting_admission_stop_reason = None
-        self.draining.clear()
+        # Suppress a successor through the first turn after the last ack, so a
+        # victim earlier in the running list can be reclaimed without racing it.
+        self.draining = self._pressure_drains
+        self._pressure_drains = {rid for rid in self.draining if self.outstanding[rid]}
         self.controller.before_schedule()
         self._step_output = output
         try:
@@ -453,15 +571,6 @@ class PaceScheduler(Scheduler):
         self.waiting = deque(r for r in self.waiting if r.request_id in visible)
         try:
             super()._schedule(output, allow_reject_stalled=allow_reject_stalled)
-            if len(self.running) >= self.config.max_num_running_reqs:
-                self.context._aps_waiting_admission_stop_reason = "max_num_seqs"
-            elif output.num_prefill_tokens + output.num_decode_tokens >= self.config.max_num_scheduled_tokens:
-                self.context._aps_waiting_admission_stop_reason = "token_budget"
-            elif self.waiting and not output.num_decode_tokens:
-                tier = self.kv_cache_manager.tiering
-                if any(r.request_id in visible and (tier is None or r.request_id not in tier.pending)
-                       for r in self.waiting):
-                    self.context._aps_waiting_admission_stop_reason = "kv_allocation"
         finally:
             self.waiting.extend(hidden)
             self._groups = self._visible = None
@@ -536,6 +645,8 @@ class PaceScheduler(Scheduler):
 
     def _forget(self, view):
         rid = view.request_id
+        self._pressure_drains.discard(rid)
+        self.draining.discard(rid)
         if rid in self.path_state.requests:
             self.controller.on_request_finishing(view)
             self.path_state.forget(rid)
@@ -606,6 +717,10 @@ class PaceScheduler(Scheduler):
             return {"ready": False}
         gate = self.controller
         cache = self.context.cache
+        free = [{name: cache.manager.group_num_free_blocks(name, p) for name in cache.manager.group_names}
+                for p in cache.partitions]
+        per_partition = cache.pool.blocks_per_partition
+        peak = max((1.0 - row["c1a"] / per_partition for row in free), default=0.0) if per_partition else 0.0
         return dict(ready=True, policy=gate.POLICY, variant=self.identity["variant"],
                     configuration_sha256=self.identity["configuration_sha256"],
                     runtime_sha256=self.identity["runtime_sha256"],
@@ -614,8 +729,7 @@ class PaceScheduler(Scheduler):
                     enhancement_active=gate.enhancement_active, gamma=gate.gamma,
                     cost_active=gate.cost.active, speed_active=gate.speed.active, kv_active=gate.kv_util.active,
                     capacity_c1a=cache.capacity_blocks, free_c1a=cache.free_blocks,
-                    free_by_partition=[{name: cache.manager.group_num_free_blocks(name, p)
-                                        for name in cache.manager.group_names} for p in cache.partitions],
+                    free_by_partition=free, max_partition_usage=peak,
                     admission_c1a=cache.gate_capacity_blocks, max_queued=self.max_queued,
                     ddr=dict(cache.manager.tiering.tier.counters) if cache.manager.tiering is not None else {},
                     counters=dict(self.counters))

@@ -101,8 +101,10 @@ The controller starts lazily with worker-reported pool sizes. It estimates
 history demand in 128-token C1A pages and deduplicates shared physical page IDs
 across programs. Before placement, the allocator checks the known input,
 committed replay, local slots, window, C2A and C1A pages in the same partition.
-Prefill and decode retain separate homogeneous turns. A hot but occupied
-partition gets one retry before cold fallback. Long prefills retain the native
+Prefill and decode retain separate homogeneous turns. A hot partition with
+no free slot or insufficient token budget gets one retry before cold
+fallback. A deferral for a copy, alignment or a partition budget does not
+reject a restore probe as a KV failure. Long prefills retain the native
 chunk budget and alignment.
 
 | Option | Default | Meaning |
@@ -150,10 +152,41 @@ Configure `BENCH_ENGINE_TOKEN` privately on the server. These controls require
 | `GET /internal/benchmark/pace` | Controller state and source/configuration fingerprints. This may include program IDs. |
 
 The default root release interval is four seconds for explicit workflows.
+An ordinary request without workflow fields bypasses the room. For a
+single-workflow latency check, set the interval to zero before submitting
+requests. A root otherwise waits until the next release boundary, which
+can add up to four seconds before the first token. Keep the same release
+policy across comparable runs. The room retains the earliest batch for
+each live program and drops the batch index at program termination.
+
+For a controlled 64-client AgentX replay, add
+`--max-queued-requests 0` to the PACE launch command or size the queue to
+cover the largest expected burst, including unreleased roots and parallel
+children. Zero disables queue backpressure. The default of 64 counts
+waiting requests, not connected clients or running slots. Log HTTP 429
+responses separately from model failures. Keep active slots, async mode,
+prefix caching, DPLB and DDR budgets fixed for the comparison.
+
 `/metrics/json` contains a `pace` object. `/metrics` contains `pypto_pace_*`
-series. Logical DDR gain, physical copy volume, lost prefix coverage and
-replayed tokens have separate counters. Use the native DDR trace to study
-transfer timing. The imported policy thresholds still require calibration on A3.
+series. In particular, monitor the following during a replay.
+
+- `max_partition_usage` is the largest fraction of C1A pages currently
+  unavailable in one partition. Compare with `free_by_partition` across
+  all three groups. The controller still uses an aggregate C1A budget.
+- `restore_requested_prefix_tokens` counts logical coverage requested
+  by readers. `restored_prefix_gain_tokens` counts extra coverage used at
+  admission. `prefix_skipped_tokens` counts the positions actually skipped
+  after subtracting window replay. `lost_prefix_tokens` includes completed
+  restores that could not be used. Compare these with the native DDR trace
+  and physical bytes. Readers can share copies within a partition. Spreading
+  them across partitions can reduce recomputation at the cost of more copies.
+- During homogeneous prefill, the decode speed signal charges elapsed time
+  to active decoders delayed by that turn. The remaining-work estimate uses
+  the per-request prefill chunk limit. These signals use scheduler feedback
+  intervals, so measure client inter-token latency independently.
+- The imported restore-cost high threshold of 40 compares logical restored
+  tokens to generated tokens over a time window. Validate it against transfer
+  timing, sustained pressure, throughput and latency on A3 before tuning.
 
 On preemption the adapter retains committed IDs, optionally publishes complete
 private history pages under request-specific keys, then frees native ownership.
@@ -162,6 +195,10 @@ and processes the remaining suffix. Missing pages lead to recomputation.
 Constrained generation and externally owned cache state remain protected.
 The native worker preserves a seeded host sampler across a PACE pause. Hardware
 numerics, transfer ordering and speed require independent device validation.
+Under physical pressure, only lower-priority, recoverable requests in the
+same partition can be displaced. PACE preserves the original admission rank
+across restarts, favors selected programs and waits for outstanding replies
+before reclaiming a victim's pages.
 
 To run the CPU-only tests with synthetic responses and copy completions, use
 `python -m pytest -q tests/unit/serving/sched/test_pace_a3.py`.

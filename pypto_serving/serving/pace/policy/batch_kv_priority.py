@@ -22,6 +22,7 @@ class RootBatchKVPriority:
         self.room = None
         self.processed_batches = 0
         self.program_batches = {}
+        self.batch_members = Counter()
         self.batch_start_s = {}
         self.sorting_batches = {}
         self.late_sort_s = scheduler.pace_config.late_sort_s
@@ -40,12 +41,15 @@ class RootBatchKVPriority:
             self.room = room
             self.processed_batches = 0
             self.program_batches = {}
+            self.batch_members.clear()
             self.batch_start_s.clear()
             self.sorting_batches.clear()
             self.late_epoch = 1
-        if self.processed_batches > len(room.batches):
+        offset = getattr(room, 'batch_offset', 0)
+        index = self.processed_batches - offset
+        if not 0 <= index <= len(room.batches):
             raise RuntimeError('Root waiting-room batch history was truncated')
-        for batch in room.batches[self.processed_batches:]:
+        for batch in room.batches[index:]:
             number = int(batch['batch'])
             if number <= 0:
                 raise RuntimeError('Invalid root waiting-room batch number')
@@ -56,10 +60,22 @@ class RootBatchKVPriority:
                 if row['batch'] != number or row['release_s'] is None:
                     raise RuntimeError('Root batch has not been released completely')
                 program = row['program_id']
-                self.program_batches[program] = min(
-                    self.program_batches.get(program, number), number)
-        self.processed_batches = len(room.batches)
+                if program not in self.program_batches:
+                    self.program_batches[program] = number
+                    self.batch_members[number] += 1
+            if not self.batch_members[number]:
+                self.batch_start_s.pop(number, None)
+        self.processed_batches = offset + len(room.batches)
         return room
+
+    def retire(self, program):
+        self.sorting_batches.pop(program, None)
+        number = self.program_batches.pop(program, None)
+        if number is not None:
+            self.batch_members[number] -= 1
+            if not self.batch_members[number]:
+                del self.batch_members[number]
+                self.batch_start_s.pop(number, None)
 
     def sorting_batch(self, program):
         return self.sorting_batches.get(program, self.program_batches[program])
